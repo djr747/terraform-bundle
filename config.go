@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -34,7 +35,7 @@ func LoadConfig(src []byte, filename string) (*Config, error) {
 	parser := hclparse.NewParser()
 	file, diags := parser.ParseHCL(src, filename)
 	if diags.HasErrors() {
-		return nil, fmt.Errorf(diags.Error())
+		return nil, errors.New(diags.Error())
 	}
 
 	body, ok := file.Body.(*hclsyntax.Body)
@@ -124,7 +125,7 @@ func (c *Config) validate() error {
 func decodeProviderConfig(expr hclsyntax.Expression) (ProviderConfig, error) {
 	val, diags := expr.Value(nil)
 	if diags.HasErrors() {
-		return ProviderConfig{}, fmt.Errorf(diags.Error())
+		return ProviderConfig{}, errors.New(diags.Error())
 	}
 	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
 		return ProviderConfig{}, fmt.Errorf("provider config must be an object")
@@ -164,7 +165,7 @@ func decodeProviderConfig(expr hclsyntax.Expression) (ProviderConfig, error) {
 func literalString(expr hclsyntax.Expression) (string, error) {
 	val, diags := expr.Value(nil)
 	if diags.HasErrors() {
-		return "", fmt.Errorf(diags.Error())
+		return "", errors.New(diags.Error())
 	}
 	if val.Type() != cty.String {
 		return "", fmt.Errorf("must be a string")
