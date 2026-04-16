@@ -343,13 +343,18 @@ func extractZip(zipPath, destDir string) error {
 	}
 	defer r.Close()
 
+	destDirAbs, err := filepath.Abs(destDir)
+	if err != nil {
+		return err
+	}
+
 	for _, f := range r.File {
-		cleanName := filepath.Clean(f.Name)
-		if cleanName == "." || strings.HasPrefix(cleanName, "..") {
+		if !filepath.IsLocal(f.Name) {
 			return fmt.Errorf("unsafe zip entry %q", f.Name)
 		}
-		target := filepath.Join(destDir, cleanName)
-		if !strings.HasPrefix(target, filepath.Clean(destDir)+string(filepath.Separator)) && filepath.Clean(target) != filepath.Clean(destDir) {
+		entryName := filepath.Clean(f.Name)
+		target := filepath.Clean(filepath.Join(destDirAbs, entryName))
+		if target != destDirAbs && !strings.HasPrefix(target, destDirAbs+string(filepath.Separator)) {
 			return fmt.Errorf("unsafe zip entry path %q", f.Name)
 		}
 
