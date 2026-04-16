@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # required to create GitHub releases
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Run unit tests before publishing anything.
+  # -----------------------------------------------------------------------
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - run: go test ./...
+
+  # -----------------------------------------------------------------------
+  # Cross-compile release binaries for all standard architectures and
+  # package each one as <name>_<os>_<arch>.zip with a SHA-256 checksum.
+  # -----------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    needs: test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: linux
+            goarch: "386"
+          - goos: linux
+            goarch: arm
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: "386"
+          - goos: freebsd
+            goarch: amd64
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build and package
+        run: |
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+
+          BIN="terraform-bundle${EXT}"
+          ARCHIVE="terraform-bundle_${TAG}_${GOOS}_${GOARCH}.zip"
+
+          go build -trimpath \
+            -ldflags="-s -w" \
+            -o "$BIN" \
+            .
+
+          zip "$ARCHIVE" "$BIN"
+          sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
+
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: |
+            terraform-bundle_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip
+            terraform-bundle_${{ github.ref_name }}_${{ matrix.goos }}_${{ matrix.goarch }}.zip.sha256
+          retention-days: 1
+
+  # -----------------------------------------------------------------------
+  # Collect all per-platform artifacts and publish a single GitHub Release.
+  # -----------------------------------------------------------------------
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release_*
+          merge-multiple: true
+          path: dist/
+
+      - name: Create combined checksums file
+        run: |
+          cd dist/
+          cat *.sha256 > ../terraform-bundle_${{ github.ref_name }}_SHA256SUMS
+          mv ../terraform-bundle_${{ github.ref_name }}_SHA256SUMS .
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: "terraform-bundle ${{ github.ref_name }}"
+          body: |
+            ## terraform-bundle ${{ github.ref_name }}
+
+            Standalone fork of HashiCorp's `tools/terraform-bundle` CLI, updated with modern dependencies and security fixes.
+
+            ### Supported platforms
+
+            | OS      | Architecture |
+            |---------|-------------|
+            | Linux   | amd64, arm64, arm, 386 |
+            | macOS   | amd64, arm64 |
+            | Windows | amd64, 386 |
+            | FreeBSD | amd64 |
+
+            ### Checksum verification
+
+            Download `terraform-bundle_${{ github.ref_name }}_SHA256SUMS` and verify:
+
+            ```shell
+            sha256sum --check terraform-bundle_${{ github.ref_name }}_SHA256SUMS
+            ```
+          files: dist/*
+          generate_release_notes: true

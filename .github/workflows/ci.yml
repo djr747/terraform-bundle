@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    branches: ["**"]
+
+permissions:
+  contents: read
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Unit tests – always run, no network required
+  # -----------------------------------------------------------------------
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: Unit tests
+        run: go test ./...
+
+  # -----------------------------------------------------------------------
+  # Cross-compile for all standard architectures
+  #
+  # These platforms match the targets Terraform Enterprise (and the original
+  # HashiCorp terraform-bundle tool) supports.  Each matrix entry produces a
+  # single release-ready archive.
+  # -----------------------------------------------------------------------
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+          - goos: linux
+            goarch: "386"
+          - goos: linux
+            goarch: arm
+          - goos: darwin
+            goarch: amd64
+          - goos: darwin
+            goarch: arm64
+          - goos: windows
+            goarch: amd64
+          - goos: windows
+            goarch: "386"
+          - goos: freebsd
+            goarch: amd64
+    env:
+      GOOS: ${{ matrix.goos }}
+      GOARCH: ${{ matrix.goarch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set binary name
+        id: names
+        run: |
+          EXT=""
+          if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
+          echo "binary=terraform-bundle_${GOOS}_${GOARCH}${EXT}" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        run: |
+          go build -trimpath \
+            -ldflags="-s -w" \
+            -o "${{ steps.names.outputs.binary }}" \
+            .
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-bundle_${{ matrix.goos }}_${{ matrix.goarch }}
+          path: ${{ steps.names.outputs.binary }}
+          retention-days: 7
+
+  # -----------------------------------------------------------------------
+  # Integration tests – require outbound network access to
+  #   releases.hashicorp.com and registry.terraform.io.
+  #
+  # Runs automatically only on pushes to the default branch; on PRs the
+  # step is skipped unless the PR carries the `run-integration` label.
+  # You can also run them manually via workflow_dispatch (set the input).
+  # -----------------------------------------------------------------------
+  integration:
+    name: Integration tests (TF_ACC)
+    runs-on: ubuntu-latest
+    # Only execute on pushes (not PRs from forks which lack secrets and may
+    # have restricted outbound network).
+    if: >
+      github.event_name == 'push' ||
+      (github.event_name == 'pull_request' &&
+       contains(github.event.pull_request.labels.*.name, 'run-integration'))
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Integration tests
+        env:
+          TF_ACC: "1"
+        # Run only tests whose names start with TestIntegration_ so normal
+        # unit tests are not duplicated here.
+        run: go test -v -timeout 15m -run TestIntegration_ ./...
