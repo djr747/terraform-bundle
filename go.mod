@@ -1,6 +1,6 @@
 module github.com/djr747/terraform-bundle
 
-go 1.25.0
+go 1.26.2
 
 require (
 	github.com/hashicorp/go-version v1.9.0
