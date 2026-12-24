@@ -242,6 +242,29 @@ TF_ACC=1 go test -v -timeout 15m -run TestIntegration_ ./...
 
 | Workflow | Trigger | What it does |
 |----------|---------|--------------|
-| [CI](.github/workflows/ci.yml) | Every push / PR | Unit tests + cross-compile matrix build |
+| [CI](.github/workflows/ci.yml) | Every push / PR | Unit tests + cross-compile matrix build; release-readiness gate on PRs targeting `main` |
 | [CI (integration)](.github/workflows/ci.yml) | Push to any branch or PR with `run-integration` label | Full bundle-build integration tests (`TF_ACC=1`) |
-| [Release](.github/workflows/release.yml) | Tag push (`v*`) | Unit tests + release cross-compile + GitHub Release with SHA-256 checksums |
+| [Release](.github/workflows/release.yml) | `VERSION` change merged to `main`, or manual dispatch | Validate version + CHANGELOG, unit tests, cross-compile, create the git tag, publish GitHub Release with SHA-256 checksums |
+| [Merge main to develop](.github/workflows/merge-main-to-develop.yml) | Push to `main` | Fast-forward `develop` to `main` |
+
+## Releasing
+
+Releases are cut by merging a version bump — never by pushing a tag by hand.
+The process mirrors the `edtw`/`koir` repositories:
+
+1. On a branch off `develop`, update the `VERSION` file (plain SemVer, e.g.
+   `0.2.0`) and add a matching unique, non-empty `## [0.2.0] - YYYY-MM-DD`
+   section to `CHANGELOG.md`.
+2. Open a PR `develop` → `main`. The `release-readiness` CI job validates the
+   inputs up front: SemVer version, unique non-empty CHANGELOG section, and no
+   existing tag. PRs that don't change `VERSION` skip validation.
+3. Merge. The Release workflow then validates the version again, runs unit
+   tests, cross-compiles all platforms, creates the `vX.Y.Z` tag, and publishes
+   the GitHub Release with per-platform archives, per-file checksums, and a
+   combined `SHA256SUMS`. Release notes come from the CHANGELOG section.
+
+The `vX.Y.Z` tag is a byproduct of the release run; tags pushed by hand produce
+no release. `workflow_dispatch` on the Release workflow (with an explicit
+version) is the manual fallback for completing or re-cutting a release; runs are
+idempotent — an existing tag is reused, and an already-published version is
+skipped as a no-op.

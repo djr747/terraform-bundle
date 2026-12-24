@@ -171,3 +171,81 @@ jobs:
         if: always()
         with:
           sarif_file: snyk.sarif
+
+  # ---------------------------------------------------------------------
+  # Pre-merge mirror of the Release workflow's input validation (koir
+  # pattern): a pull request targeting main that changes VERSION runs the
+  # same checks the post-merge gate runs, so invalid release inputs fail
+  # on the PR instead of after merge. Pull requests that do not change
+  # VERSION are not releases and pass through without validation. The
+  # authoritative gate remains the Release workflow; this job is
+  # intentionally not part of any needs chain and cannot affect the
+  # release path.
+  # ---------------------------------------------------------------------
+  release-readiness:
+    name: Release readiness
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Validate release inputs (version, changelog section, tag)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          git fetch --no-tags --quiet origin "$BASE_REF"
+
+          # Base version: empty when the base branch has no VERSION file yet
+          # (bootstrap case).
+          if BASE_VERSION="$(git show "origin/$BASE_REF:VERSION" 2>/dev/null)"; then
+            BASE_VERSION="$(printf '%s' "$BASE_VERSION" | tr -d '[:space:]')"
+          else
+            BASE_VERSION=""
+          fi
+
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          VERSION_NUMBER="${VERSION#v}"
+          BASE_VERSION_NUMBER="${BASE_VERSION#v}"
+
+          if [ "$BASE_VERSION_NUMBER" = "$VERSION_NUMBER" ]; then
+            echo "Version unchanged from $BASE_REF (v$VERSION_NUMBER): not a release pull request, skipping release validation." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! [[ "$VERSION_NUMBER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::VERSION '$VERSION_NUMBER' is not valid SemVer"
+            exit 1
+          fi
+
+          SECTIONS=$(awk -v ver="$VERSION_NUMBER" 'index($0, "## [" ver "]") == 1 { n++ } END { print n+0 }' CHANGELOG.md)
+          if [ "$SECTIONS" != "1" ]; then
+            echo "::error::CHANGELOG.md must have exactly one '## [$VERSION_NUMBER]' section (found $SECTIONS)"
+            exit 1
+          fi
+
+          BODY=$(awk -v ver="$VERSION_NUMBER" '
+            index($0, "## [" ver "]") == 1 { inside=1; next }
+            inside && index($0, "## [") == 1 { exit }
+            inside { print }
+          ' CHANGELOG.md)
+          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+            echo "::error::CHANGELOG.md section for $VERSION_NUMBER is empty"
+            exit 1
+          fi
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$VERSION_NUMBER")" ]; then
+            if gh release view "v$VERSION_NUMBER" --repo "$REPO" >/dev/null 2>&1; then
+              echo "v$VERSION_NUMBER is already tagged and published: merging this pull request will be a no-op for releasing." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::tag v$VERSION_NUMBER exists but has no published release; complete it via workflow_dispatch on the Release workflow"
+            exit 1
+          fi
+
+          echo "Release inputs valid for v$VERSION_NUMBER: SemVer version, unique non-empty CHANGELOG section, no existing tag." >> "$GITHUB_STEP_SUMMARY"

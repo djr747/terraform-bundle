@@ -1,0 +1,54 @@
+name: Merge main to develop
+
+# Ported from edtw/koir: after a release (or any change) lands on main,
+# fast-forward develop so the integration branch never drifts behind.
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  merge:
+    name: Merge main into develop
+    permissions:
+      contents: write
+    runs-on: ubuntu-26.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if main is ahead of develop
+        id: check-ahead
+        run: |
+          # fail fast and enable pipefail to catch errors
+          set -euo pipefail
+
+          # Fetch the remote branches (full history)
+          git fetch origin main develop
+
+          # Make sure develop exists remotely
+          if ! git show-ref --verify --quiet refs/remotes/origin/develop; then
+            echo "no develop branch exists on remote, nothing to do"
+            echo "ahead=false" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+
+          # Compare remote refs directly to avoid ambiguous local names
+          if git rev-list --count origin/develop..origin/main > 0; then
+            echo "main is ahead of develop"
+            echo "ahead=true" >> $GITHUB_OUTPUT
+          else
+            echo "develop is up-to-date or ahead"
+            echo "ahead=false" >> $GITHUB_OUTPUT
+          fi
+
+      - name: Merge main into develop (only if ahead)
+        if: steps.check-ahead.outputs.ahead == 'true'
+        run: |
+          git checkout develop
+          git merge main --no-edit --ff-only  # Use fast-forward only to avoid merge commits
+          git push origin develop
