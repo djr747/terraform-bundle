@@ -92,8 +92,12 @@ jobs:
 
       - name: Build
         run: |
+          VERSION_STR="dev"
+          if [ -f VERSION ]; then
+            VERSION_STR="v$(tr -d '[:space:]' < VERSION)"
+          fi
           go build -trimpath \
-            -ldflags="-s -w" \
+            -ldflags="-s -w -X main.bundleVersion=${VERSION_STR}" \
             -o "${{ steps.names.outputs.binary }}" \
             .
 

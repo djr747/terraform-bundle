@@ -60,14 +60,18 @@ sha256sum --check terraform-bundle_<version>_SHA256SUMS
 ## Usage
 
 ```text
-terraform-bundle package [options] <config-file>
+terraform-bundle [-version] package [options] <config-file>
 
 Options:
+  -version          Print the terraform-bundle version and exit
   -os=<name>         Target operating system (default: current OS)
   -arch=<name>       Target CPU architecture (default: current arch)
   -plugin-dir=<path> Directory containing locally-built provider plugins
                      (default: ./.plugins)
 ```
+
+Release builds inject the version from the `VERSION` manifest at compile time
+(see "Build from source"); unversioned local builds report `dev`.
 
 Build a bundle for the current platform:
 
@@ -210,7 +214,12 @@ complete example.
 ```bash
 git clone https://github.com/djr747/terraform-bundle.git
 cd terraform-bundle
+
+# Development build (reports version "dev")
 go build -o terraform-bundle .
+
+# Release-style build (binary self-reports the VERSION manifest value)
+go build -trimpath -ldflags="-s -w -X main.bundleVersion=v$(cat VERSION)" -o terraform-bundle .
 ```
 
 Cross-compile for a specific platform:

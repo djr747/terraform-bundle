@@ -211,7 +211,7 @@ jobs:
           ARCHIVE="terraform-bundle_${TAG}_${GOOS}_${GOARCH}.zip"
 
           go build -trimpath \
-            -ldflags="-s -w" \
+            -ldflags="-s -w -X main.bundleVersion=${TAG}" \
             -o "$BIN" \
             .
 
