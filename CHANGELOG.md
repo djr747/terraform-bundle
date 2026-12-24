@@ -28,6 +28,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   HashiCorp's `tools/terraform-bundle` (Terraform v0.15.5 era); the earlier
   `0.1.x` releases sorted below that lineage, misrepresenting the fork's
   provenance. `1.0.0` supersedes them.
+- Consolidated dependabot bumps (supersedes PRs #3–#9): hcl/v2 v2.24.0 →
+  v2.26.0 and go-cty v1.18.1 → v1.20.1 (currency-only; OSV-clean at the
+  target pins, plus one new indirect dep go-textseg/v17 v17.0.1, also
+  OSV-clean), and SHA-pinned every GitHub Action in ci.yml/release.yml to
+  its latest stable release — checkout v7.0.1, setup-go v7.1.0,
+  upload-artifact v7.0.2, download-artifact v8.0.2, action-gh-release
+  v3.0.6, codeql upload-sarif v4.39.7 — no mutable tag refs remain.
 
 ## [0.1.1] - 2026-12-24
 
