@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-24
+
+### Added
+
+- `VERSION` manifest drives releases: merging a version bump to `main` cuts
+  the release (the git tag and GitHub Release are pipeline byproducts; manual
+  tag pushes no longer produce releases). See README "Releasing".
+- `release-readiness` CI gate validates VERSION + CHANGELOG + tag state on
+  pull requests targeting `main`.
+- `merge-main-to-develop` workflow fast-forwards `develop` after `main` moves.
+- `terraform-bundle -version` reports the release version, injected at build
+  time from the VERSION manifest via ldflags.
+- End-to-end integration test (`TestIntegration_BundleUsable`) proving a
+  produced bundle is usable offline: package, extract, execute the bundled
+  terraform binary, then `init -plugin-dir` + `plan` against the bundled
+  provider with the registry unreachable.
+
+### Changed
+
+- Version series moves to an independent `1.x` line. The fork originated from
+  HashiCorp's `tools/terraform-bundle` (Terraform v0.15.5 era); the earlier
+  `0.1.x` releases sorted below that lineage, misrepresenting the fork's
+  provenance. `1.0.0` supersedes them.
+
 ## [0.1.1] - 2026-12-24
 
 ### Security
