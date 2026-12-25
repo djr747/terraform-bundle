@@ -36,6 +36,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   upload-artifact v7.0.2, download-artifact v8.0.2, action-gh-release
   v3.0.6, codeql upload-sarif v4.39.7 — no mutable tag refs remain.
 
+### Fixed
+
+- Release workflow hardening from PR review: version-change detection now
+  compares the VERSION manifest across the full push range (before → after
+  SHAs) instead of only the last commit, so multi-commit pushes, rebase
+  merges, and range pushes that bump VERSION earlier in the range still cut
+  the release.
+- Recovery re-cuts now build the tagged commit: when `vX.Y.Z` already exists
+  (e.g. re-run after a failed publication, with `main` advanced since), every
+  downstream job checks out the tagged commit, so published binaries always
+  match the release's source.
+- `merge-main-to-develop` ahead-count comparison fixed: `git rev-list --count
+  ... > 0` was shell redirection to a file named `0` (always true); now a real
+  `-gt 0` test.
+- Checksum merge step uses a `./`-prefixed glob (SonarCloud S6573).
+
 ## [0.1.1] - 2026-12-24
 
 ### Security

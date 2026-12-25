@@ -38,7 +38,8 @@ jobs:
           fi
 
           # Compare remote refs directly to avoid ambiguous local names
-          if git rev-list --count origin/develop..origin/main > 0; then
+          AHEAD_COUNT="$(git rev-list --count origin/develop..origin/main)"
+          if [ "$AHEAD_COUNT" -gt 0 ]; then
             echo "main is ahead of develop"
             echo "ahead=true" >> $GITHUB_OUTPUT
           else

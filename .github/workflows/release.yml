@@ -48,25 +48,43 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 0
 
       - name: Detect version change
         id: check
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
         run: |
           # For workflow_dispatch, always proceed (manual release)
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             echo "version-changed=true" >> "$GITHUB_OUTPUT"
             echo "Manual release via workflow_dispatch"
             exit 0
           fi
 
-          # For push events, check whether the VERSION file content changed
-          if git diff HEAD~1 HEAD -- VERSION | grep -E '^\+[^+]|^-[^-]' >/dev/null 2>&1; then
+          # For push events, compare the VERSION manifest between the push's
+          # before and after SHAs. A last-commit-only diff (HEAD~1..HEAD)
+          # misses multi-commit pushes, rebase merges, and range pushes that
+          # change VERSION earlier in the range.
+          ZERO="0000000000000000000000000000000000000000"
+          if [ "$EVENT_BEFORE" = "$ZERO" ] || ! git cat-file -e "${EVENT_BEFORE}^{commit}" 2>/dev/null; then
+            # New ref or force-push (before unreachable): treat as changed so
+            # the release path validates; the already-published guard keeps
+            # re-runs and re-cuts safe.
             echo "version-changed=true" >> "$GITHUB_OUTPUT"
-            echo "VERSION changed - proceeding with release"
+            echo "push before-SHA unavailable (${EVENT_BEFORE}) - treating as changed"
+            exit 0
+          fi
+
+          BEFORE_VERSION="$(git show "${EVENT_BEFORE}:VERSION" 2>/dev/null | tr -d '[:space:]')"
+          AFTER_VERSION="$(tr -d '[:space:]' < VERSION)"
+          if [ "$BEFORE_VERSION" != "$AFTER_VERSION" ]; then
+            echo "version-changed=true" >> "$GITHUB_OUTPUT"
+            echo "VERSION changed (${BEFORE_VERSION:-<none>} -> $AFTER_VERSION) - proceeding with release"
           else
             echo "version-changed=false" >> "$GITHUB_OUTPUT"
-            echo "VERSION unchanged - skipping release"
+            echo "VERSION unchanged ($AFTER_VERSION) - skipping release"
           fi
 
   validate-version:
@@ -116,6 +134,20 @@ jobs:
             echo "v$VERSION_NUMBER is already tagged and published - release run is a no-op" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+          # Recovery pinning: when the tag already exists (re-cut after a
+          # failed publication, possibly with main advanced since), build the
+          # TAGGED commit so the published binaries always match the release's
+          # source. Otherwise build the triggering commit.
+          RELEASE_REF="$GITHUB_SHA"
+          if git fetch --quiet origin "+refs/tags/v$VERSION_NUMBER:refs/tags/ci-release-pin" 2>/dev/null; then
+            PINNED="$(git rev-parse --verify 'refs/tags/ci-release-pin^{commit}' 2>/dev/null)"
+            if [ -n "$PINNED" ]; then
+              RELEASE_REF="$PINNED"
+              echo "Tag v$VERSION_NUMBER exists - pinning release build to tagged commit $RELEASE_REF" >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+          echo "release-ref=$RELEASE_REF" >> "$GITHUB_OUTPUT"
+
       - name: Validate semantic version
         env:
           VERSION_NUMBER: ${{ steps.set_version.outputs.version-number }}
@@ -154,6 +186,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-version.outputs.release-ref }}
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -196,6 +230,8 @@ jobs:
       TAG: ${{ needs.validate-version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-version.outputs.release-ref }}
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -238,6 +274,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-version.outputs.release-ref }}
 
       - name: Configure git user
         run: |
@@ -274,6 +312,8 @@ jobs:
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate-version.outputs.release-ref }}
 
       - name: Download all release artifacts
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -287,7 +327,7 @@ jobs:
           TAG: ${{ needs.validate-version.outputs.version }}
         run: |
           cd dist/
-          cat *.sha256 > "../terraform-bundle_${TAG}_SHA256SUMS"
+          cat ./*.sha256 > "../terraform-bundle_${TAG}_SHA256SUMS"
           mv "../terraform-bundle_${TAG}_SHA256SUMS" .
 
       - name: Build release notes
