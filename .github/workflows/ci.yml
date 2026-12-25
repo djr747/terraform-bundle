@@ -176,7 +176,128 @@ jobs:
         with:
           sarif_file: snyk.sarif
 
-  # ---------------------------------------------------------------------
+  # -----------------------------------------------------------------------
+  # Snyk Code (SAST) scan – static analysis of the source tree. This
+  # complements the dependency-focused "Snyk security scan" job above and
+  # uses a DIFFERENT Snyk product: `snyk code test` consumes Snyk Code
+  # (SAST) quota only — it never runs `snyk test`, so open-source scan
+  # quota is untouched by this job. Do not add `snyk test` steps here.
+  #
+  # Findings are logged in the job, uploaded as SARIF to code scanning,
+  # and summarised as an in-place PR comment (pull requests only).
+  #
+  # Requires a SNYK_TOKEN repository secret with Snyk Code access.
+  # Report-only on pull requests; a non-zero exit code (findings at or
+  # above the threshold) blocks pushes — same semantics as the
+  # dependency scan job.
+  # -----------------------------------------------------------------------
+  snyk-code:
+    name: Snyk Code scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+
+      - name: Run Snyk Code (SAST)
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          # Snyk Code (SAST) only — never `snyk test` (open-source quota).
+          snyk code test \
+            --severity-threshold=high \
+            --sarif-file-output=snyk-code.sarif \
+            --json-file-output=snyk-code.json
+
+      - name: Upload Snyk Code SARIF result
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: always() && hashFiles('snyk-code.sarif') != ''
+        with:
+          sarif_file: snyk-code.sarif
+
+      - name: Comment findings on PR
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, subprocess
+
+          MARKER = "<!-- snyk-code -->"
+          repo = os.environ["GH_REPO"]
+          pr = os.environ["PR_NUMBER"]
+          sha = os.environ["COMMIT_SHA"][:12]
+          run_url = os.environ["RUN_URL"]
+          sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+          footer = f"\n\nScan: [job log]({run_url}) · commit `{sha}`"
+
+          def gh(*args):
+              return subprocess.run(["gh", *args], capture_output=True, text=True)
+
+          # locate an existing marker comment (update in place; never stack)
+          r = gh("api", f"repos/{repo}/issues/{pr}/comments?per_page=100",
+                 "--jq", f'[.[] | select(.body | startswith("{MARKER}")) | .id] | first // empty')
+          existing = r.stdout.strip()
+
+          # read scan output; a missing/unparseable file means the scan
+          # itself failed (entitlement, token, CLI error) — say so plainly
+          vulns = None
+          try:
+              with open("snyk-code.json") as f:
+                  vulns = json.load(f).get("vulnerabilities") or []
+          except Exception:
+              pass
+
+          if vulns is None:
+              body = (f"{MARKER}\n## Snyk Code (SAST) — scan did not complete\n\n"
+                      "No results file was produced — check the job log (Snyk Code "
+                      "entitlement, token, or CLI error).")
+          elif not vulns:
+              body = f"{MARKER}\n## Snyk Code (SAST) — no findings"
+          else:
+              counts = {}
+              rows = []
+              for v in vulns:
+                  sev = str(v.get("severity", "unknown")).lower()
+                  counts[sev] = counts.get(sev, 0) + 1
+                  rng = (v.get("ranges") or [{}])[0]
+                  loc = rng.get("file", "?")
+                  if rng.get("startLine") is not None:
+                      loc = f"{loc}:{rng['startLine']}"
+                  rows.append((sev_rank.get(sev, 9), loc, sev,
+                               v.get("id") or "?", v.get("title") or ""))
+              rows.sort()
+              summary = ", ".join(f"{k}: {counts[k]}" for k in
+                                  ("critical", "high", "medium", "low") if counts.get(k))
+              lines = [f"{MARKER}\n## Snyk Code (SAST) — {len(vulns)} finding(s) ({summary})\n"]
+              for _, loc, sev, vid, title in rows[:20]:
+                  lines.append(f"- **{sev.upper()}** `{vid}` — `{loc}` — {title}")
+              if len(rows) > 20:
+                  lines.append(f"- …and {len(rows) - 20} more (see job log / code scanning)")
+              body = "\n".join(lines)
+
+          body += footer
+          if existing:
+              rc = gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing}",
+                      "-f", f"body={body}").returncode
+          else:
+              rc = gh("api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments",
+                      "-f", f"body={body}").returncode
+          raise SystemExit(rc)
+          PYEOF
+
+  # -----------------------------------------------------------------------
   # Pre-merge mirror of the Release workflow's input validation (koir
   # pattern): a pull request targeting main that changes VERSION runs the
   # same checks the post-merge gate runs, so invalid release inputs fail

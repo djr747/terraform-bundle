@@ -15,6 +15,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `release-readiness` CI gate validates VERSION + CHANGELOG + tag state on
   pull requests targeting `main`.
 - `merge-main-to-develop` workflow fast-forwards `develop` after `main` moves.
+- Snyk Code (SAST) scan in CI: static analysis of the source tree with
+  findings logged in the job, uploaded as SARIF to code scanning, and
+  summarised as an in-place PR comment. Report-only on pull requests;
+  blocks pushes at the high-severity threshold — same semantics as the
+  dependency scan. Consumes Snyk Code quota only; open-source
+  (dependency) scans are unchanged.
 - `terraform-bundle -version` reports the release version, injected at build
   time from the VERSION manifest via ldflags.
 - End-to-end integration test (`TestIntegration_BundleUsable`) proving a
