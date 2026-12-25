@@ -51,6 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ... > 0` was shell redirection to a file named `0` (always true); now a real
   `-gt 0` test.
 - Checksum merge step uses a `./`-prefixed glob (SonarCloud S6573).
+- Security hardening of untrusted-input paths: provider-source host
+  segments are now validated (dot-separated labels, optional numeric
+  port) — a host like `..` could traverse out of the bundle's plugin
+  directory; `-os`/`-arch` flag values are restricted to lowercase
+  alphanumerics for the same reason; extracted zip entries keep
+  permission bits only (setuid/setgid/sticky bits embedded in an
+  archive are no longer propagated).
 
 ## [0.1.1] - 2026-12-24
 

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -21,6 +22,11 @@ import (
 
 var releaseHost = "https://releases.hashicorp.com"
 var pluginDir = ".plugins"
+
+// goosArchPattern restricts -os/-arch values to plain lowercase
+// alphanumerics (linux, amd64, ...): they flow into filesystem paths and
+// download URLs, so path separators and traversal segments must not pass.
+var goosArchPattern = regexp.MustCompile(`^[a-z0-9]+$`)
 
 type ui interface {
 	Info(string)
@@ -45,9 +51,17 @@ func (c *PackageCommand) Run(args []string) int {
 	osName := runtime.GOOS
 	archName := runtime.GOARCH
 	if *osPtr != "" {
+		if !goosArchPattern.MatchString(*osPtr) {
+			c.ui.Error(fmt.Sprintf("invalid -os value %q: expected lowercase letters and digits (e.g. linux)", *osPtr))
+			return 1
+		}
 		osName = *osPtr
 	}
 	if *archPtr != "" {
+		if !goosArchPattern.MatchString(*archPtr) {
+			c.ui.Error(fmt.Sprintf("invalid -arch value %q: expected lowercase letters and digits (e.g. amd64)", *archPtr))
+			return 1
+		}
 		archName = *archPtr
 	}
 	if *pluginDirPtr != "" {
@@ -372,7 +386,9 @@ func extractZip(zipPath, destDir string) error {
 		if err != nil {
 			return err
 		}
-		mode := f.Mode()
+		// Permission bits only: never propagate setuid/setgid/sticky or
+		// file-type bits embedded in a zip entry into the extracted tree.
+		mode := f.Mode().Perm()
 		if mode == 0 {
 			mode = 0o755
 		}

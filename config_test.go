@@ -7,6 +7,37 @@ import (
 	"testing"
 )
 
+func TestParseProviderSourceHostValidation(t *testing.T) {
+	bad := []string{
+		"../a/b",              // traversal segment in host
+		"a..b/x/y",            // empty label between dots
+		"example.com./x/y",    // trailing dot -> empty label
+		".x.com/ns/type",      // leading dot -> empty label
+		"-bad/x/y",            // label cannot start with hyphen
+		"example.com:/x/y",    // empty port
+		"example.com:abc/x/y", // non-numeric port
+		":/x/y",               // host is only a colon
+		"1:2:3/x/y",           // multiple colons
+	}
+	for _, src := range bad {
+		if _, err := parseProviderSource("test", src); err == nil {
+			t.Errorf("parseProviderSource(%q): expected error, got nil", src)
+		}
+	}
+	good := []string{
+		"example.com/x/y",
+		"localhost/x/y",
+		"127.0.0.1:8443/x/y",
+		"my-registry.internal:443/x/y",
+		"registry.terraform.io/hashicorp/null",
+	}
+	for _, src := range good {
+		if _, err := parseProviderSource("test", src); err != nil {
+			t.Errorf("parseProviderSource(%q): unexpected error: %v", src, err)
+		}
+	}
+}
+
 func TestLoadConfigValid(t *testing.T) {
 	src := []byte(`
 terraform {
@@ -54,6 +85,7 @@ func TestParseProviderSourceDefaults(t *testing.T) {
 		t.Fatalf("unexpected source: %#v", s)
 	}
 }
+
 // ---------------------------------------------------------------------------
 // LoadConfigFile
 // ---------------------------------------------------------------------------
