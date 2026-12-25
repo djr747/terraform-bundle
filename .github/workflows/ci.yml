@@ -17,9 +17,9 @@ jobs:
     name: Unit tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -34,7 +34,7 @@ jobs:
         run: go tool cover -func=coverage.out
 
       - name: Upload coverage report
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
           path: coverage.out
@@ -76,9 +76,9 @@ jobs:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -92,13 +92,17 @@ jobs:
 
       - name: Build
         run: |
+          VERSION_STR="dev"
+          if [ -f VERSION ]; then
+            VERSION_STR="v$(tr -d '[:space:]' < VERSION)"
+          fi
           go build -trimpath \
-            -ldflags="-s -w" \
+            -ldflags="-s -w -X main.bundleVersion=${VERSION_STR}" \
             -o "${{ steps.names.outputs.binary }}" \
             .
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: terraform-bundle_${{ matrix.goos }}_${{ matrix.goarch }}
           path: ${{ steps.names.outputs.binary }}
@@ -122,9 +126,9 @@ jobs:
       (github.event_name == 'pull_request' &&
        contains(github.event.pull_request.labels.*.name, 'run-integration'))
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -151,9 +155,9 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           cache: true
@@ -167,7 +171,233 @@ jobs:
           args: --severity-threshold=high --sarif-file-output=snyk.sarif
 
       - name: Upload Snyk SARIF result
-        uses: github/codeql-action/upload-sarif@v4
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         if: always()
         with:
           sarif_file: snyk.sarif
+
+  # -----------------------------------------------------------------------
+  # Snyk Code (SAST) scan – static analysis of the source tree. This
+  # complements the dependency-focused "Snyk security scan" job above and
+  # uses a DIFFERENT Snyk product: `snyk code test` consumes Snyk Code
+  # (SAST) quota only — it never runs `snyk test`, so open-source scan
+  # quota is untouched by this job. Do not add `snyk test` steps here.
+  #
+  # Findings are logged in the job, uploaded as SARIF to code scanning,
+  # and summarised as an in-place PR comment (pull requests only).
+  #
+  # Requires a SNYK_TOKEN repository secret with Snyk Code access.
+  # Report-only on pull requests; a non-zero exit code (findings at or
+  # above the threshold) blocks pushes — same semantics as the
+  # dependency scan job.
+  # -----------------------------------------------------------------------
+  snyk-code:
+    name: Snyk Code scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+
+      - name: Run Snyk Code (SAST)
+        continue-on-error: ${{ github.event_name == 'pull_request' }}
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+        run: |
+          # Snyk Code (SAST) only — never `snyk test` (open-source quota).
+          snyk code test \
+            --severity-threshold=high \
+            --sarif-file-output=snyk-code.sarif \
+            --json-file-output=snyk-code.json
+
+      - name: Upload Snyk Code SARIF result
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        if: always() && hashFiles('snyk-code.sarif') != ''
+        with:
+          sarif_file: snyk-code.sarif
+
+      - name: Comment findings on PR
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 - <<'PYEOF'
+          import json, os, subprocess
+
+          MARKER = "<!-- snyk-code -->"
+          repo = os.environ["GH_REPO"]
+          pr = os.environ["PR_NUMBER"]
+          sha = os.environ["COMMIT_SHA"][:12]
+          run_url = os.environ["RUN_URL"]
+          sev_rank = {"critical": 0, "error": 0, "high": 1, "warning": 2,
+                      "medium": 2, "note": 3, "low": 3}
+          footer = f"\n\nScan: [job log]({run_url}) · commit `{sha}`"
+
+          def gh(*args):
+              return subprocess.run(["gh", *args], capture_output=True, text=True)
+
+          # locate an existing marker comment (update in place; never stack)
+          r = gh("api", f"repos/{repo}/issues/{pr}/comments?per_page=100",
+                 "--jq", f'[.[] | select(.body | startswith("{MARKER}")) | .id] | first // empty')
+          existing = r.stdout.strip()
+
+          # Findings come from the scan's JSON output. Some Snyk CLI versions
+          # skip the JSON file when there are zero findings, so fall back to
+          # the SARIF (always written when the scan completes). Only when
+          # neither file exists did the scan itself fail (entitlement,
+          # token, CLI error) — say so plainly.
+          rows = []
+          parsed = False
+          try:
+              with open("snyk-code.json") as f:
+                  data = json.load(f)
+              parsed = True
+              for v in data.get("vulnerabilities") or []:
+                  sev = str(v.get("severity", "unknown")).lower()
+                  rng = (v.get("ranges") or [{}])[0]
+                  loc = rng.get("file", "?")
+                  if rng.get("startLine") is not None:
+                      loc = f"{loc}:{rng['startLine']}"
+                  rows.append((sev_rank.get(sev, 9), loc, sev,
+                               v.get("id") or "?", v.get("title") or ""))
+          except Exception:
+              pass
+          if not rows:
+              try:
+                  with open("snyk-code.sarif") as f:
+                      sarif = json.load(f)
+                  parsed = True
+                  for run in sarif.get("runs") or []:
+                      for res in run.get("results") or []:
+                          sev = str(res.get("level", "note")).lower()
+                          loc = "?"
+                          for fl in res.get("locations") or []:
+                              pl = fl.get("physicalLocation") or {}
+                              uri = (pl.get("artifactLocation") or {}).get("uri", "?")
+                              start = (pl.get("region") or {}).get("startLine")
+                              loc = f"{uri}:{start}" if start is not None else uri
+                              break
+                          rows.append((sev_rank.get(sev, 9), loc, sev,
+                                       res.get("ruleId") or "?",
+                                       (res.get("message") or {}).get("text", "")))
+              except Exception:
+                  pass
+
+          if not parsed:
+              body = (f"{MARKER}\n## Snyk Code (SAST) — scan did not complete\n\n"
+                      "No results file was produced — check the job log (Snyk Code "
+                      "entitlement, token, or CLI error).")
+          elif not rows:
+              body = f"{MARKER}\n## Snyk Code (SAST) — no findings"
+          else:
+              counts = {}
+              for _, _, sev, _, _ in rows:
+                  counts[sev] = counts.get(sev, 0) + 1
+              rows.sort()
+              summary = ", ".join(f"{k}: {counts[k]}" for k in
+                                  ("critical", "error", "high", "warning",
+                                   "medium", "note", "low") if counts.get(k))
+              lines = [f"{MARKER}\n## Snyk Code (SAST) — {len(rows)} finding(s) ({summary})\n"]
+              for _, loc, sev, vid, title in rows[:20]:
+                  lines.append(f"- **{sev.upper()}** `{vid}` — `{loc}` — {title}")
+              if len(rows) > 20:
+                  lines.append(f"- …and {len(rows) - 20} more (see job log / code scanning)")
+              body = "\n".join(lines)
+
+          body += footer
+          if existing:
+              rc = gh("api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing}",
+                      "-f", f"body={body}").returncode
+          else:
+              rc = gh("api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments",
+                      "-f", f"body={body}").returncode
+          raise SystemExit(rc)
+          PYEOF
+
+  # -----------------------------------------------------------------------
+  # Pre-merge mirror of the Release workflow's input validation (koir
+  # pattern): a pull request targeting main that changes VERSION runs the
+  # same checks the post-merge gate runs, so invalid release inputs fail
+  # on the PR instead of after merge. Pull requests that do not change
+  # VERSION are not releases and pass through without validation. The
+  # authoritative gate remains the Release workflow; this job is
+  # intentionally not part of any needs chain and cannot affect the
+  # release path.
+  # ---------------------------------------------------------------------
+  release-readiness:
+    name: Release readiness
+    runs-on: ubuntu-26.04
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Validate release inputs (version, changelog section, tag)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          git fetch --no-tags --quiet origin "$BASE_REF"
+
+          # Base version: empty when the base branch has no VERSION file yet
+          # (bootstrap case).
+          if BASE_VERSION="$(git show "origin/$BASE_REF:VERSION" 2>/dev/null)"; then
+            BASE_VERSION="$(printf '%s' "$BASE_VERSION" | tr -d '[:space:]')"
+          else
+            BASE_VERSION=""
+          fi
+
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          VERSION_NUMBER="${VERSION#v}"
+          BASE_VERSION_NUMBER="${BASE_VERSION#v}"
+
+          if [ "$BASE_VERSION_NUMBER" = "$VERSION_NUMBER" ]; then
+            echo "Version unchanged from $BASE_REF (v$VERSION_NUMBER): not a release pull request, skipping release validation." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if ! [[ "$VERSION_NUMBER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::VERSION '$VERSION_NUMBER' is not valid SemVer"
+            exit 1
+          fi
+
+          SECTIONS=$(awk -v ver="$VERSION_NUMBER" 'index($0, "## [" ver "]") == 1 { n++ } END { print n+0 }' CHANGELOG.md)
+          if [ "$SECTIONS" != "1" ]; then
+            echo "::error::CHANGELOG.md must have exactly one '## [$VERSION_NUMBER]' section (found $SECTIONS)"
+            exit 1
+          fi
+
+          BODY=$(awk -v ver="$VERSION_NUMBER" '
+            index($0, "## [" ver "]") == 1 { inside=1; next }
+            inside && index($0, "## [") == 1 { exit }
+            inside { print }
+          ' CHANGELOG.md)
+          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
+            echo "::error::CHANGELOG.md section for $VERSION_NUMBER is empty"
+            exit 1
+          fi
+
+          if [ -n "$(git ls-remote --tags origin "refs/tags/v$VERSION_NUMBER")" ]; then
+            if gh release view "v$VERSION_NUMBER" --repo "$REPO" >/dev/null 2>&1; then
+              echo "v$VERSION_NUMBER is already tagged and published: merging this pull request will be a no-op for releasing." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::error::tag v$VERSION_NUMBER exists but has no published release; complete it via workflow_dispatch on the Release workflow"
+            exit 1
+          fi
+
+          echo "Release inputs valid for v$VERSION_NUMBER: SemVer version, unique non-empty CHANGELOG section, no existing tag." >> "$GITHUB_STEP_SUMMARY"

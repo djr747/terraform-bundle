@@ -19,6 +19,40 @@ import (
 	"github.com/hashicorp/go-version"
 )
 
+func TestPackageCommandRejectsUnsafeOSArch(t *testing.T) {
+	cases := []struct {
+		flag    string
+		value   string
+		wantFrg string
+	}{
+		{"-os", "../evil", "invalid -os"},
+		{"-os", "linux/amd64", "invalid -os"},
+		{"-os", "LINUX", "invalid -os"},
+		{"-arch", "..", "invalid -arch"},
+		{"-arch", "amd64/../../x", "invalid -arch"},
+	}
+	for _, tc := range cases {
+		var out, errBuf bytes.Buffer
+		cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
+		code := cmd.Run([]string{tc.flag, tc.value, "nonexistent-config.hcl"})
+		if code != 1 {
+			t.Errorf("Run(%s %q): expected rc 1, got %d", tc.flag, tc.value, code)
+		}
+		if !strings.Contains(errBuf.String(), tc.wantFrg) {
+			t.Errorf("Run(%s %q): expected %q in stderr, got %q", tc.flag, tc.value, tc.wantFrg, errBuf.String())
+		}
+	}
+	// valid values pass validation and fail later on the missing config file
+	var out, errBuf bytes.Buffer
+	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
+	if code := cmd.Run([]string{"-os", "linux", "-arch", "amd64", "nonexistent-config.hcl"}); code != 1 {
+		t.Errorf("valid -os/-arch: expected rc 1 from missing config, got %d", code)
+	}
+	if !strings.Contains(errBuf.String(), "Failed to read config") {
+		t.Errorf("valid -os/-arch: expected config-load failure, got %q", errBuf.String())
+	}
+}
+
 func TestBundleFilename(t *testing.T) {
 	cmd := &PackageCommand{}
 	got := cmd.bundleFilename("1.2.3", time.Date(2026, 4, 16, 22, 47, 0, 0, time.FixedZone("x", -7*60*60)), "linux", "amd64")
@@ -69,7 +103,7 @@ func makeTestZip(t *testing.T, entries map[string]string) string {
 
 func TestExtractZip_safe(t *testing.T) {
 	zipPath := makeTestZip(t, map[string]string{
-		"terraform":                            "fake-binary",
+		"terraform":                           "fake-binary",
 		"plugins/registry.terraform.io/a/b/c": "fake-plugin",
 	})
 	destDir := t.TempDir()
@@ -454,6 +488,63 @@ func TestExtractZip_fileWithZeroMode(t *testing.T) {
 	// After the mode-0 fallback, the file must be owner-executable (0755 & ~umask).
 	if info.Mode().Perm()&0o100 == 0 {
 		t.Fatalf("expected executable bit set, got mode %v", info.Mode().Perm())
+	}
+}
+
+func TestExtractZip_specialModeBitsStripped(t *testing.T) {
+	var buf bytes.Buffer
+	w := zip.NewWriter(&buf)
+	// A malicious archive can carry setuid/sticky bits in the entry mode;
+	// extraction must not propagate them to the filesystem.
+	hdr := &zip.FileHeader{Name: "setuid-binary"}
+	hdr.SetMode(os.ModeSetuid | os.ModeSticky | 0o755)
+	fw, err := w.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write([]byte("#!/bin/sh")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	tmpFile, err := os.CreateTemp(t.TempDir(), "test-*.zip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tmpFile.Write(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	tmpFile.Close()
+
+	// sanity: the probe archive really carries the special bits
+	r, err := zip.OpenReader(tmpFile.Name())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m := r.File[0].Mode(); m&os.ModeSetuid == 0 || m&os.ModeSticky == 0 {
+		r.Close()
+		t.Skipf("zip round-trip dropped special bits (mode %v); cannot exercise the fix", m)
+	}
+	r.Close()
+
+	destDir := t.TempDir()
+	if err := extractZip(tmpFile.Name(), destDir); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	info, err := os.Stat(filepath.Join(destDir, "setuid-binary"))
+	if err != nil {
+		t.Fatalf("expected file to exist: %v", err)
+	}
+	if info.Mode()&os.ModeSetuid != 0 {
+		t.Errorf("setuid bit propagated from zip entry: %v", info.Mode())
+	}
+	if info.Mode()&os.ModeSticky != 0 {
+		t.Errorf("sticky bit propagated from zip entry: %v", info.Mode())
+	}
+	if got := info.Mode().Perm(); got != 0o755 {
+		t.Errorf("permission bits not preserved: got %o, want 755", got)
 	}
 }
 

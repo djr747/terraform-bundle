@@ -16,6 +16,7 @@ import (
 	"archive/zip"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -139,9 +140,142 @@ providers {
 	}
 }
 
+// TestIntegration_BundleUsable proves the produced bundle is a complete,
+// offline-usable Terraform distribution — the contract Terraform Enterprise
+// relies on when a bundle zip is registered as a custom Terraform version
+// (README: "Installing a bundle in Terraform Enterprise"): run tasks get a
+// working terraform binary plus provider plugins without registry access.
+//
+//  1. package a bundle (terraform core + null provider) for the host platform
+//  2. extract it and execute the bundled terraform binary (version check)
+//  3. terraform init -plugin-dir=<bundle>/plugins and terraform plan with the
+//     registry made unreachable (dead proxy) — success proves the bundled
+//     provider binaries are installed and executed from the bundle alone.
+//
+// Empirical note (terraform 1.9.8): filesystem_mirror and TF_PLUGIN_CACHE_DIR
+// still request the registry discovery document (.well-known/terraform.json)
+// and fail offline; -plugin-dir resolves providers from a local tree with no
+// registry query at all. The bundle's plugins/ directory is exactly the
+// registry-format tree -plugin-dir consumes:
+// registry.terraform.io/<namespace>/<type>/<version>/<os>_<arch>/.
+func TestIntegration_BundleUsable(t *testing.T) {
+	skipUnlessNetworkAccess(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("executes the extracted terraform binary; windows runners not supported by this test")
+	}
+
+	configSrc := []byte(`
+terraform {
+  version = "1.9.8"
+}
+providers {
+  null = {
+    versions = ["3.2.3"]
+  }
+}
+`)
+
+	outDir := t.TempDir()
+	bundlePath, stdout, stderr := runBundlePackage(t, configSrc, outDir, runtime.GOOS, runtime.GOARCH)
+	if stderr != "" {
+		t.Errorf("unexpected stderr:\n%s", stderr)
+	}
+	if !strings.Contains(stdout, "All done!") {
+		t.Fatalf("package did not complete:\n%s", stdout)
+	}
+
+	// Extract the bundle using the tool's own production extraction path
+	// (same function used to unpack downloaded artifacts; preserves modes).
+	extractDir := t.TempDir()
+	if err := extractZip(bundlePath, extractDir); err != nil {
+		t.Fatalf("failed extracting bundle: %v", err)
+	}
+
+	terraformBin := filepath.Join(extractDir, "terraform")
+	if _, err := os.Stat(terraformBin); err != nil {
+		t.Fatalf("bundled terraform binary missing from archive: %v", err)
+	}
+
+	// The bundled core binary executes and reports the configured version.
+	out, err := runCmd(t, terraformBin, []string{"version"}, "", nil)
+	if err != nil {
+		t.Fatalf("bundled terraform version failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "v1.9.8") {
+		t.Errorf("expected bundled terraform to report v1.9.8; got:\n%s", out)
+	}
+
+	// Offline init + plan against the bundled provider.
+	workDir := t.TempDir()
+	mainTF := []byte(`
+terraform {
+  required_providers {
+    null = {
+      source  = "hashicorp/null"
+      version = "3.2.3"
+    }
+  }
+}
+
+provider "null" {}
+
+resource "null_resource" "test" {
+  triggers = { value = "bundle" }
+}
+`)
+	if err := os.WriteFile(filepath.Join(workDir, "main.tf"), mainTF, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dead proxy: any registry contact fails immediately. Signature
+	// verification is skipped because the signing keys live on the registry.
+	offline := map[string]string{
+		"HTTP_PROXY":              "http://127.0.0.1:9",
+		"HTTPS_PROXY":             "http://127.0.0.1:9",
+		"http_proxy":              "http://127.0.0.1:9",
+		"https_proxy":             "http://127.0.0.1:9",
+		"NO_PROXY":                "",
+		"no_proxy":                "",
+		"TF_SKIP_PROVIDER_VERIFY": "1",
+	}
+
+	pluginsDir := filepath.Join(extractDir, "plugins")
+	initOut, err := runCmd(t, terraformBin, []string{"init", "-input=false", "-no-color", "-plugin-dir=" + pluginsDir}, workDir, offline)
+	if err != nil {
+		t.Fatalf("offline init from bundle failed: %v\n%s", err, initOut)
+	}
+	if !strings.Contains(initOut, "Installed hashicorp/null") {
+		t.Errorf("expected provider installed from the bundle; got:\n%s", initOut)
+	}
+
+	planOut, err := runCmd(t, terraformBin, []string{"plan", "-input=false", "-no-color"}, workDir, offline)
+	if err != nil {
+		t.Fatalf("offline plan from bundle failed: %v\n%s", err, planOut)
+	}
+	if !strings.Contains(planOut, "1 to add") {
+		t.Errorf("expected plan to add the null_resource; got:\n%s", planOut)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // helpers
 // ---------------------------------------------------------------------------
+
+// runCmd runs a command with optional extra environment variables and an
+// optional working directory, returning combined output.
+func runCmd(t *testing.T, name string, args []string, dir string, extraEnv map[string]string) (string, error) {
+	t.Helper()
+	cmd := exec.Command(name, args...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.Env = os.Environ()
+	for k, v := range extraEnv {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
+	out, err := cmd.CombinedOutput()
+	return string(out), err
+}
 
 // captureUI is a simple in-memory UI that accumulates output for assertions.
 type captureUI struct {
@@ -149,7 +283,7 @@ type captureUI struct {
 	errs strings.Builder
 }
 
-func (u *captureUI) Info(msg string) { u.info.WriteString(msg + "\n") }
+func (u *captureUI) Info(msg string)  { u.info.WriteString(msg + "\n") }
 func (u *captureUI) Error(msg string) { u.errs.WriteString(msg + "\n") }
 
 // runBundlePackage writes configSrc to a temp file, changes to outDir,

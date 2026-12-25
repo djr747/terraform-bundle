@@ -195,8 +195,8 @@ func parseProviderSource(defaultName, source string) (providerSource, error) {
 		}
 		return providerSource{Host: "registry.terraform.io", Namespace: parts[0], Type: parts[1]}, nil
 	case 3:
-		if strings.TrimSpace(parts[0]) == "" {
-			return providerSource{}, fmt.Errorf("host segment must not be empty")
+		if err := validateProviderHost(parts[0]); err != nil {
+			return providerSource{}, err
 		}
 		if err := validateProviderToken(parts[1], "namespace"); err != nil {
 			return providerSource{}, err
@@ -213,6 +213,32 @@ func parseProviderSource(defaultName, source string) (providerSource, error) {
 func validateProviderToken(v, segment string) error {
 	if !providerTokenPattern.MatchString(v) {
 		return fmt.Errorf("invalid %s segment %q", segment, v)
+	}
+	return nil
+}
+
+// validateProviderHost validates the optional host segment of a provider
+// source ("host/namespace/type"). The host flows into filesystem paths
+// (bundle plugin directories) and request URLs, so traversal segments
+// ("..", empty labels) must not pass. Accepted: dot-separated labels
+// matching the token pattern, with an optional numeric port suffix
+// (e.g. "registry.terraform.io", "localhost", "127.0.0.1:8443").
+func validateProviderHost(host string) error {
+	if strings.TrimSpace(host) == "" {
+		return fmt.Errorf("host segment must not be empty")
+	}
+	hostOnly := host
+	if i := strings.LastIndex(host, ":"); i >= 0 {
+		port := host[i+1:]
+		if port == "" || strings.Trim(port, "0123456789") != "" {
+			return fmt.Errorf("invalid host segment %q", host)
+		}
+		hostOnly = host[:i]
+	}
+	for _, label := range strings.Split(hostOnly, ".") {
+		if !providerTokenPattern.MatchString(label) {
+			return fmt.Errorf("invalid host segment %q", host)
+		}
 	}
 	return nil
 }
