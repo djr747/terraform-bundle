@@ -228,7 +228,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          COMMIT_SHA: ${{ github.sha }}
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python3 - <<'PYEOF'
@@ -239,7 +239,8 @@ jobs:
           pr = os.environ["PR_NUMBER"]
           sha = os.environ["COMMIT_SHA"][:12]
           run_url = os.environ["RUN_URL"]
-          sev_rank = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+          sev_rank = {"critical": 0, "error": 0, "high": 1, "warning": 2,
+                      "medium": 2, "note": 3, "low": 3}
           footer = f"\n\nScan: [job log]({run_url}) · commit `{sha}`"
 
           def gh(*args):
@@ -250,37 +251,63 @@ jobs:
                  "--jq", f'[.[] | select(.body | startswith("{MARKER}")) | .id] | first // empty')
           existing = r.stdout.strip()
 
-          # read scan output; a missing/unparseable file means the scan
-          # itself failed (entitlement, token, CLI error) — say so plainly
-          vulns = None
+          # Findings come from the scan's JSON output. Some Snyk CLI versions
+          # skip the JSON file when there are zero findings, so fall back to
+          # the SARIF (always written when the scan completes). Only when
+          # neither file exists did the scan itself fail (entitlement,
+          # token, CLI error) — say so plainly.
+          rows = []
+          parsed = False
           try:
               with open("snyk-code.json") as f:
-                  vulns = json.load(f).get("vulnerabilities") or []
-          except Exception:
-              pass
-
-          if vulns is None:
-              body = (f"{MARKER}\n## Snyk Code (SAST) — scan did not complete\n\n"
-                      "No results file was produced — check the job log (Snyk Code "
-                      "entitlement, token, or CLI error).")
-          elif not vulns:
-              body = f"{MARKER}\n## Snyk Code (SAST) — no findings"
-          else:
-              counts = {}
-              rows = []
-              for v in vulns:
+                  data = json.load(f)
+              parsed = True
+              for v in data.get("vulnerabilities") or []:
                   sev = str(v.get("severity", "unknown")).lower()
-                  counts[sev] = counts.get(sev, 0) + 1
                   rng = (v.get("ranges") or [{}])[0]
                   loc = rng.get("file", "?")
                   if rng.get("startLine") is not None:
                       loc = f"{loc}:{rng['startLine']}"
                   rows.append((sev_rank.get(sev, 9), loc, sev,
                                v.get("id") or "?", v.get("title") or ""))
+          except Exception:
+              pass
+          if not rows:
+              try:
+                  with open("snyk-code.sarif") as f:
+                      sarif = json.load(f)
+                  parsed = True
+                  for run in sarif.get("runs") or []:
+                      for res in run.get("results") or []:
+                          sev = str(res.get("level", "note")).lower()
+                          loc = "?"
+                          for fl in res.get("locations") or []:
+                              pl = fl.get("physicalLocation") or {}
+                              uri = (pl.get("artifactLocation") or {}).get("uri", "?")
+                              start = (pl.get("region") or {}).get("startLine")
+                              loc = f"{uri}:{start}" if start is not None else uri
+                              break
+                          rows.append((sev_rank.get(sev, 9), loc, sev,
+                                       res.get("ruleId") or "?",
+                                       (res.get("message") or {}).get("text", "")))
+              except Exception:
+                  pass
+
+          if not parsed:
+              body = (f"{MARKER}\n## Snyk Code (SAST) — scan did not complete\n\n"
+                      "No results file was produced — check the job log (Snyk Code "
+                      "entitlement, token, or CLI error).")
+          elif not rows:
+              body = f"{MARKER}\n## Snyk Code (SAST) — no findings"
+          else:
+              counts = {}
+              for _, _, sev, _, _ in rows:
+                  counts[sev] = counts.get(sev, 0) + 1
               rows.sort()
               summary = ", ".join(f"{k}: {counts[k]}" for k in
-                                  ("critical", "high", "medium", "low") if counts.get(k))
-              lines = [f"{MARKER}\n## Snyk Code (SAST) — {len(vulns)} finding(s) ({summary})\n"]
+                                  ("critical", "error", "high", "warning",
+                                   "medium", "note", "low") if counts.get(k))
+              lines = [f"{MARKER}\n## Snyk Code (SAST) — {len(rows)} finding(s) ({summary})\n"]
               for _, loc, sev, vid, title in rows[:20]:
                   lines.append(f"- **{sev.upper()}** `{vid}` — `{loc}` — {title}")
               if len(rows) > 20:
