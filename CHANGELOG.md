@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Add Terraform and OpenTofu examples with offline `init` and `plan` tests for
   both bundles.
 
+### Changed
+
+- Update the Go toolchain and module lock, pin the Snyk CLI version, and run
+  both Snyk scans in the configured organization.
+- Add links to coverage, maintainability, duplication, and code scanning reports.
+
 ### Fixed
 
 - Pin release builds and recovery to the validated commit. Verify the archives

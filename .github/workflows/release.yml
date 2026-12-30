@@ -123,10 +123,8 @@ jobs:
             VERSION_NUMBER="${INPUT_VERSION#v}"
           fi
 
-          if ! [[ "$VERSION_NUMBER" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "::error::Invalid release version format"
-            exit 1
-          fi
+          source .github/scripts/release-inputs.sh
+          valid_release_version "$VERSION_NUMBER"
 
           TAG="v$VERSION_NUMBER"
           RELEASE_REF="$(git rev-parse HEAD)"
@@ -148,32 +146,14 @@ jobs:
             exit 1
           fi
 
+          validate_release_changelog "$VERSION_NUMBER"
+
           {
             echo "version=$TAG"
             echo "version-number=$VERSION_NUMBER"
             echo "already-released=$ALREADY_RELEASED"
             echo "release-ref=$RELEASE_REF"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Validate CHANGELOG section
-        env:
-          VERSION_NUMBER: ${{ steps.set_version.outputs.version-number }}
-        run: |
-          # koir discipline: exactly one, non-empty section per released version
-          SECTIONS=$(awk -v ver="$VERSION_NUMBER" 'index($0, "## [" ver "]") == 1 { n++ } END { print n+0 }' CHANGELOG.md)
-          if [ "$SECTIONS" != "1" ]; then
-            echo "::error::CHANGELOG.md must have exactly one '## [$VERSION_NUMBER]' section (found $SECTIONS)"
-            exit 1
-          fi
-          BODY=$(awk -v ver="$VERSION_NUMBER" '
-            index($0, "## [" ver "]") == 1 { inside=1; next }
-            inside && index($0, "## [") == 1 { exit }
-            inside { print }
-          ' CHANGELOG.md)
-          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
-            echo "::error::CHANGELOG.md section for $VERSION_NUMBER is empty"
-            exit 1
-          fi
 
   test:
     name: Unit and integration tests

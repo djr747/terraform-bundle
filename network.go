@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
+	_ "embed"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -29,23 +32,32 @@ func newDistributionTransport() *http.Transport {
 
 var globalIPv6 = netip.MustParsePrefix("2000::/3")
 
-// Special-use ranges that pass IsGlobalUnicast, including cloud platform
-// endpoints and IPv6 ranges that can embed IPv4 destinations.
-var restrictedNetworks = []netip.Prefix{
-	netip.MustParsePrefix("0.0.0.0/8"),
-	netip.MustParsePrefix("100.64.0.0/10"),
-	netip.MustParsePrefix("168.63.129.16/32"),
-	netip.MustParsePrefix("192.0.0.0/24"),
-	netip.MustParsePrefix("192.0.2.0/24"),
-	netip.MustParsePrefix("192.88.99.0/24"),
-	netip.MustParsePrefix("198.18.0.0/15"),
-	netip.MustParsePrefix("198.51.100.0/24"),
-	netip.MustParsePrefix("203.0.113.0/24"),
-	netip.MustParsePrefix("240.0.0.0/4"),
-	netip.MustParsePrefix("2001::/23"),
-	netip.MustParsePrefix("2001:db8::/32"),
-	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("3fff::/20"),
+//go:embed restricted-networks.txt
+var restrictedNetworksFile string
+
+var restrictedNetworks = loadRestrictedNetworks()
+
+func loadRestrictedNetworks() []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, line := range strings.Split(restrictedNetworksFile, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			prefixes = append(prefixes, netip.MustParsePrefix(line))
+		}
+	}
+	return prefixes
+}
+
+func distributionGET(ctx context.Context, endpoint string, timeout time.Duration) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	if err := checkDistributionURL(req.URL); err != nil {
+		return nil, err
+	}
+	client := &http.Client{Transport: distributionTransport, Timeout: timeout, CheckRedirect: checkRedirect}
+	return client.Do(req)
 }
 
 func checkDialAddress(_ string, address string, _ syscall.RawConn) error {

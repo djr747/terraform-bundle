@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/djr747/terraform-bundle/actions/workflows/ci.yml/badge.svg)](https://github.com/djr747/terraform-bundle/actions/workflows/ci.yml)
 [![Release](https://github.com/djr747/terraform-bundle/actions/workflows/release.yml/badge.svg)](https://github.com/djr747/terraform-bundle/actions/workflows/release.yml)
+[![Quality Gate](https://sonarcloud.io/api/project_badges/measure?project=djr747_terraform-bundle&metric=alert_status)](https://sonarcloud.io/dashboard?id=djr747_terraform-bundle)
+[![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=djr747_terraform-bundle&metric=sqale_rating)](https://sonarcloud.io/component_measures?id=djr747_terraform-bundle&metric=sqale_rating)
 
 A standalone, maintained fork of HashiCorp's historical `tools/terraform-bundle`
 CLI (extracted from the Terraform `v0.15.5` monorepo).
@@ -25,6 +27,7 @@ version to Terraform Enterprise.
 - [Installing a bundle in Terraform Enterprise](#installing-a-bundle-in-terraform-enterprise)
 - [Build from source](#build-from-source)
 - [Running tests](#running-tests)
+- [Code quality and security](#code-quality-and-security)
 - [CI/CD](#cicd)
 
 ---
@@ -285,6 +288,20 @@ TF_ACC=1 go test -v -timeout 15m -run TestIntegration_ ./...
 ```
 
 ---
+
+## Code quality and security
+
+| Report | Where to find it |
+|--------|------------------|
+| Unit-test coverage | Open a [CI run](https://github.com/djr747/terraform-bundle/actions/workflows/ci.yml?query=branch%3Amain) to see the total in its summary. Download the `coverage-report` artifact for function-level coverage and the raw Go profile. |
+| Quality gate, code smells, and duplication | [SonarQube Cloud dashboard](https://sonarcloud.io/dashboard?id=djr747_terraform-bundle), [maintainability issues](https://sonarcloud.io/project/issues?id=djr747_terraform-bundle&impactSoftwareQualities=MAINTAINABILITY&issueStatuses=OPEN%2CCONFIRMED), and [duplication details](https://sonarcloud.io/component_measures?id=djr747_terraform-bundle&metric=duplicated_lines_density). |
+| Security findings | [GitHub code scanning](https://github.com/djr747/terraform-bundle/security/code-scanning) and the Snyk Open Source and Snyk Code jobs in [CI](https://github.com/djr747/terraform-bundle/actions/workflows/ci.yml). |
+
+The Snyk jobs use the repository's `SNYK_TOKEN` secret, which needs access
+to the organization configured in [CI](.github/workflows/ci.yml).
+The Open Source scan tests `go.mod` and uses the repository URL and default
+branch to select the monitored target's policies. The Code scan analyzes the
+checked-out repository and publishes its SARIF to GitHub.
 
 ## CI/CD
 

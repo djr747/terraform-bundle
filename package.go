@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -310,24 +309,11 @@ func downloadAndExtractProviderArchive(ctx context.Context, src providerSource, 
 	if err := getJSON(ctx, endpoint, &info); err != nil {
 		return err
 	}
-	downloadURL, err := url.Parse(info.DownloadURL)
-	if err != nil || checkDistributionURL(downloadURL) != nil {
-		return fmt.Errorf("unexpected non-HTTPS or invalid provider download URL")
-	}
-
 	return downloadAndExtractZip(info.DownloadURL, targetDir)
 }
 
 func getJSON(ctx context.Context, url string, out any) error {
-	client := &http.Client{Transport: distributionTransport, Timeout: 60 * time.Second, CheckRedirect: checkRedirect}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return err
-	}
-	if err := checkDistributionURL(req.URL); err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
+	resp, err := distributionGET(ctx, url, 60*time.Second)
 	if err != nil {
 		return err
 	}
@@ -354,15 +340,7 @@ func downloadAndExtractZip(downloadURL, destDir string) error {
 	defer os.Remove(tmpName)
 	defer tmpFile.Close()
 
-	client := &http.Client{Transport: distributionTransport, Timeout: 120 * time.Second, CheckRedirect: checkRedirect}
-	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return err
-	}
-	if err := checkDistributionURL(req.URL); err != nil {
-		return err
-	}
-	resp, err := client.Do(req)
+	resp, err := distributionGET(context.Background(), downloadURL, 120*time.Second)
 	if err != nil {
 		return err
 	}

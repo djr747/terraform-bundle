@@ -768,7 +768,7 @@ func TestDownloadAndExtractProviderArchive_nonHTTPSDownloadURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for non-HTTPS download URL")
 	}
-	if !strings.Contains(err.Error(), "non-HTTPS") {
+	if !strings.Contains(err.Error(), "require an HTTPS URL") {
 		t.Fatalf("unexpected error: %s", err)
 	}
 }
