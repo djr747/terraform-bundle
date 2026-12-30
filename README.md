@@ -7,10 +7,9 @@ A standalone, maintained fork of HashiCorp's historical `tools/terraform-bundle`
 CLI (extracted from the Terraform `v0.15.5` monorepo).
 
 `terraform-bundle` creates "bundle archives" — zip files that contain a pinned
-Terraform binary alongside a curated set of provider plugins.  These bundles
-are the standard way to supply Terraform and providers to environments that
-cannot reach the public registry at runtime (air-gapped systems, locked-down
-Terraform Enterprise instances, etc.).
+Terraform or OpenTofu binary alongside a curated set of provider plugins.
+Use them to run Terraform or OpenTofu offline or to supply a custom Terraform
+version to Terraform Enterprise.
 
 ---
 
@@ -22,6 +21,7 @@ Terraform Enterprise instances, etc.).
 - [Configuration format](#configuration-format)
 - [Examples](#examples)
 - [Custom providers](#custom-providers)
+- [Using a bundle offline](#using-a-bundle-offline)
 - [Installing a bundle in Terraform Enterprise](#installing-a-bundle-in-terraform-enterprise)
 - [Build from source](#build-from-source)
 - [Running tests](#running-tests)
@@ -46,7 +46,7 @@ Pre-built binaries for the following platforms are published on the
 ## Installation
 
 Download the binary for your platform from the
-[Releases](https://github.com/djr747/terraform-bundle/releases) page, extract
+[Releases](https://github.com/djr747/terraform-bundle/releases) page using the download links in the release notes. Extract
 the zip, and place the binary on your `PATH`.
 
 Verify the checksum using the `SHA256SUMS` file published with each release:
@@ -89,14 +89,17 @@ The resulting zip file is named:
 
 ```
 terraform_<version>-bundle<YYYYMMDDHH>_<os>_<arch>.zip
+tofu_<version>-bundle<YYYYMMDDHH>_<os>_<arch>.zip
 ```
+
+The prefix identifies the CLI in the archive. The timestamp uses UTC.
 
 ---
 
 ## Configuration format
 
-Create an HCL file that declares the Terraform version and the providers to
-include.
+Create an HCL file with exactly one `terraform` or `opentofu` block. Add a
+`providers` block to bundle one or more plugins.
 
 ```hcl
 terraform {
@@ -125,11 +128,18 @@ providers {
 }
 ```
 
-### `terraform` block
+### Core block
 
-| Field     | Required | Description                                     |
-|-----------|----------|-------------------------------------------------|
-| `version` | yes      | Exact Terraform version to include (≥ 0.13.0). |
+| Block | Required field | Description |
+|-------|----------------|-------------|
+| `terraform` | `version` | Exact Terraform release version, starting at 0.13.0. |
+| `opentofu` | `version` | Exact OpenTofu release version, starting at 1.6.0. Use the published version without the leading `v`. |
+
+```hcl
+opentofu {
+  version = "1.11.7"
+}
+```
 
 ### `providers` block
 
@@ -138,9 +148,15 @@ Each key is a provider short name.  The value is an object with:
 | Field      | Required | Description                                                      |
 |------------|----------|------------------------------------------------------------------|
 | `versions` | yes      | List of version constraints.  Each resolves independently.      |
-| `source`   | no       | Full provider source (`namespace/type` or `host/namespace/type`). Defaults to `registry.terraform.io/hashicorp/<name>`. |
+| `source`   | no       | Provider source (`namespace/type` or `host/namespace/type`). When omitted, the namespace is `hashicorp` and the type is the provider key. |
 
 ---
+
+A source without a hostname uses `registry.terraform.io` for Terraform or
+`registry.opentofu.org` for OpenTofu. An explicit hostname overrides that
+default. Registry lookups and downloads require direct HTTPS access to public
+addresses. For providers on a private network, place the provider binary in
+the local plugin directory before running the bundler.
 
 ## Examples
 
@@ -148,7 +164,9 @@ Ready-to-use configuration files are in the [`examples/`](examples/) directory:
 
 | File | Description |
 |------|-------------|
-| [`examples/minimal.hcl`](examples/minimal.hcl) | Terraform core binary only, no providers. |
+| [`examples/minimal.hcl`](examples/minimal.hcl) | Terraform core binary only. |
+| [`examples/terraform-null.hcl`](examples/terraform-null.hcl) | Terraform with the Null provider. |
+| [`examples/opentofu-null.hcl`](examples/opentofu-null.hcl) | OpenTofu with the Null provider. |
 | [`examples/aws-enterprise.hcl`](examples/aws-enterprise.hcl) | AWS + null + random; typical for TFE deployments. |
 | [`examples/multi-cloud.hcl`](examples/multi-cloud.hcl) | AWS, Azure, GCP, Kubernetes, and utilities. |
 | [`examples/custom-provider.hcl`](examples/custom-provider.hcl) | Mixing an internal provider with an official one. |
@@ -160,6 +178,12 @@ terraform-bundle package -os=linux -arch=amd64 examples/aws-enterprise.hcl
 ```
 
 ---
+
+Build an OpenTofu bundle for the current platform:
+
+```bash
+terraform-bundle package examples/opentofu-null.hcl
+```
 
 ## Custom providers
 
@@ -187,6 +211,19 @@ See [`examples/custom-provider.hcl`](examples/custom-provider.hcl) for a
 complete example.
 
 ---
+
+## Using a bundle offline
+
+Extract the ZIP on the target machine. In your configuration directory, run
+one of these commands with the absolute path to the extracted bundle:
+
+```bash
+/path/to/bundle/terraform init -plugin-dir=/path/to/bundle/plugins
+/path/to/bundle/tofu init -plugin-dir=/path/to/bundle/plugins
+```
+
+Use the same CLI for subsequent commands. Your configuration must use the
+provider source addresses and versions available in the bundle.
 
 ## Installing a bundle in Terraform Enterprise
 
@@ -238,8 +275,10 @@ Unit tests (no network required):
 go test ./...
 ```
 
-Integration tests (requires outbound network access to
-`releases.hashicorp.com` and `registry.terraform.io`):
+Integration tests (requires outbound network access to GitHub Releases,
+`releases.hashicorp.com`, `registry.terraform.io` and `registry.opentofu.org`).
+The suite packages both example bundles and runs each CLI's `init` and `plan`
+against the bundled provider with registry access disabled.
 
 ```bash
 TF_ACC=1 go test -v -timeout 15m -run TestIntegration_ ./...
@@ -253,7 +292,7 @@ TF_ACC=1 go test -v -timeout 15m -run TestIntegration_ ./...
 |----------|---------|--------------|
 | [CI](.github/workflows/ci.yml) | Every push / PR | Unit tests + cross-compile matrix build; release-readiness gate on PRs targeting `main` |
 | [CI (integration)](.github/workflows/ci.yml) | Push to any branch or PR with `run-integration` label | Full bundle-build integration tests (`TF_ACC=1`) |
-| [Release](.github/workflows/release.yml) | `VERSION` change merged to `main`, or manual dispatch | Validate version + CHANGELOG, unit tests, cross-compile, create the git tag, publish GitHub Release with SHA-256 checksums |
+| [Release](.github/workflows/release.yml) | `VERSION` change on `main`, or manual dispatch on `main` | Validate inputs, run unit and integration tests, build and verify all archives, and publish the GitHub Release with direct download links and SHA-256 checksums |
 | [Merge main to develop](.github/workflows/merge-main-to-develop.yml) | Push to `main` | Fast-forward `develop` to `main` |
 
 ## Releasing
@@ -267,13 +306,14 @@ The process mirrors the `edtw`/`koir` repositories:
 2. Open a PR `develop` → `main`. The `release-readiness` CI job validates the
    inputs up front: SemVer version, unique non-empty CHANGELOG section, and no
    existing tag. PRs that don't change `VERSION` skip validation.
-3. Merge. The Release workflow then validates the version again, runs unit
-   tests, cross-compiles all platforms, creates the `vX.Y.Z` tag, and publishes
-   the GitHub Release with per-platform archives, per-file checksums, and a
-   combined `SHA256SUMS`. Release notes come from the CHANGELOG section.
+3. After CI passes, merge the PR. The Release workflow validates the version
+   and changelog, runs `go vet` and both test suites, builds each supported
+   platform, and verifies the archives and checksums. It creates the
+   `vX.Y.Z` tag, uploads the files to a draft release, and publishes the draft
+   when every asset is present. Release notes link each archive and
+   checksum and include the matching changelog section.
 
-The `vX.Y.Z` tag is a byproduct of the release run; tags pushed by hand produce
-no release. `workflow_dispatch` on the Release workflow (with an explicit
-version) is the manual fallback for completing or re-cutting a release; runs are
-idempotent — an existing tag is reused, and an already-published version is
-skipped as a no-op.
+For recovery, run the Release workflow on `main` with the explicit version.
+An existing tag pins the build to its original commit. The version must match
+`VERSION` at that commit, or at the dispatch commit for a new tag. The workflow
+reuses an existing draft and skips versions that are already published.

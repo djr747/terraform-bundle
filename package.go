@@ -8,8 +8,11 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -21,7 +24,8 @@ import (
 )
 
 var releaseHost = "https://releases.hashicorp.com"
-var pluginDir = ".plugins"
+
+const openTofuReleaseHost = "https://github.com/opentofu/opentofu/releases/download"
 
 // goosArchPattern restricts -os/-arch values to plain lowercase
 // alphanumerics (linux, amd64, ...): they flow into filesystem paths and
@@ -42,7 +46,7 @@ func (c *PackageCommand) Run(args []string) int {
 	flags.SetOutput(io.Discard)
 	osPtr := flags.String("os", "", "Target operating system")
 	archPtr := flags.String("arch", "", "Target CPU architecture")
-	pluginDirPtr := flags.String("plugin-dir", "", "Path to custom plugins directory")
+	pluginDir := flags.String("plugin-dir", ".plugins", "Path to custom plugins directory")
 	if err := flags.Parse(args); err != nil {
 		c.ui.Error(err.Error())
 		return 1
@@ -64,8 +68,8 @@ func (c *PackageCommand) Run(args []string) int {
 		}
 		archName = *archPtr
 	}
-	if *pluginDirPtr != "" {
-		pluginDir = *pluginDirPtr
+	if *pluginDir == "" {
+		*pluginDir = ".plugins"
 	}
 
 	if flags.NArg() != 1 {
@@ -85,26 +89,26 @@ func (c *PackageCommand) Run(args []string) int {
 		c.ui.Error(fmt.Sprintf("Could not create temporary dir: %s", err))
 		return 1
 	}
+	defer os.RemoveAll(tmpDir)
 	workDir, err := filepath.EvalSymlinks(tmpDir)
 	if err != nil {
 		c.ui.Error(fmt.Sprintf("Error evaluating symlinks: %s", err))
 		return 1
 	}
-	defer os.RemoveAll(workDir)
-
-	c.ui.Info(fmt.Sprintf("Fetching Terraform %s core package...", config.Terraform.Version))
-	coreZipURL := c.coreURL(config.Terraform.Version, osName, archName)
+	name, display, release, _ := config.core()
+	c.ui.Info(fmt.Sprintf("Fetching %s %s core package...", display, release))
+	coreZipURL := coreURL(name, release, osName, archName)
 	if err := downloadAndExtractZip(coreZipURL, workDir); err != nil {
 		c.ui.Error(fmt.Sprintf("Failed to fetch core package from %s: %s", coreZipURL, err))
 		return 1
 	}
 
-	if err := c.installProviders(workDir, config, osName, archName); err != nil {
+	if err := c.installProviders(workDir, config, osName, archName, *pluginDir); err != nil {
 		c.ui.Error(err.Error())
 		return 1
 	}
 
-	outFn := c.bundleFilename(config.Terraform.Version, time.Now(), osName, archName)
+	outFn := bundleFilename(name, release, time.Now(), osName, archName)
 	c.ui.Info(fmt.Sprintf("Creating %s ...", outFn))
 	if err := zipDir(workDir, outFn); err != nil {
 		c.ui.Error(err.Error())
@@ -115,18 +119,29 @@ func (c *PackageCommand) Run(args []string) int {
 	return 0
 }
 
-func (c *PackageCommand) installProviders(workDir string, config *Config, osName, archName string) error {
+func (c *PackageCommand) installProviders(workDir string, config *Config, osName, archName, pluginDir string) error {
 	pluginsRoot := filepath.Join(workDir, "plugins")
 	if err := os.MkdirAll(pluginsRoot, 0o755); err != nil {
 		return fmt.Errorf("failed to create plugin root directory: %w", err)
 	}
 
 	seen := make(map[string]struct{})
+	_, _, _, registry := config.core()
+
+	var localPlugins fs.FS
+	if localRoot, err := os.OpenRoot(pluginDir); err == nil {
+		defer localRoot.Close()
+		localPlugins = localRoot.FS()
+	}
 
 	for name, providerCfg := range config.Providers {
-		src, err := parseProviderSource(name, providerCfg.Source)
+		src, err := parseProviderSource(name, providerCfg.Source, registry)
 		if err != nil {
 			return fmt.Errorf("invalid provider source string: %s", providerCfg.Source)
+		}
+		sourcePath, err := filepath.Localize(strings.Join([]string{src.Host, src.Namespace, src.Type}, "/"))
+		if err != nil {
+			return fmt.Errorf("invalid provider directory for %s: %w", providerDisplay(src), err)
 		}
 
 		for _, constraint := range providerCfg.Versions {
@@ -135,15 +150,15 @@ func (c *PackageCommand) installProviders(workDir string, config *Config, osName
 				return err
 			}
 
-			if localBinary, found := findLocalProviderBinary(pluginDir, src, constraint, osName, archName); found {
+			if localBinary, found := findLocalProviderBinary(localPlugins, src, constraint, osName, archName); found {
 				c.ui.Info(fmt.Sprintf("- Using local provider %s from %q", providerDisplay(src), pluginDir))
-				v := filepath.Base(filepath.Dir(filepath.Dir(localBinary)))
-				targetDir := filepath.Join(pluginsRoot, src.Host, src.Namespace, src.Type, v, fmt.Sprintf("%s_%s", osName, archName))
+				v := path.Base(path.Dir(path.Dir(localBinary)))
+				targetDir := filepath.Join(pluginsRoot, sourcePath, v, fmt.Sprintf("%s_%s", osName, archName))
 				if err := os.MkdirAll(targetDir, 0o755); err != nil {
 					return fmt.Errorf("failed creating provider target directory: %w", err)
 				}
-				target := filepath.Join(targetDir, filepath.Base(localBinary))
-				if err := copyFile(localBinary, target); err != nil {
+				target := filepath.Join(targetDir, path.Base(localBinary))
+				if err := copyFile(localPlugins, localBinary, target); err != nil {
 					return fmt.Errorf("failed copying local provider: %w", err)
 				}
 				continue
@@ -163,7 +178,7 @@ func (c *PackageCommand) installProviders(workDir string, config *Config, osName
 			seen[installKey] = struct{}{}
 
 			c.ui.Info(fmt.Sprintf("- Installing %s v%s...", providerDisplay(src), selectedVersion))
-			targetDir := filepath.Join(pluginsRoot, src.Host, src.Namespace, src.Type, selectedVersion, fmt.Sprintf("%s_%s", osName, archName))
+			targetDir := filepath.Join(pluginsRoot, sourcePath, selectedVersion, fmt.Sprintf("%s_%s", osName, archName))
 			if err := os.MkdirAll(targetDir, 0o755); err != nil {
 				return fmt.Errorf("failed creating provider target directory: %w", err)
 			}
@@ -176,9 +191,8 @@ func (c *PackageCommand) installProviders(workDir string, config *Config, osName
 	return nil
 }
 
-func findLocalProviderBinary(root string, src providerSource, constraint string, osName, archName string) (string, bool) {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
+func findLocalProviderBinary(root fs.FS, src providerSource, constraint string, osName, archName string) (string, bool) {
+	if root == nil {
 		return "", false
 	}
 	constraintObj, err := version.NewConstraint(constraint)
@@ -186,8 +200,8 @@ func findLocalProviderBinary(root string, src providerSource, constraint string,
 		return "", false
 	}
 
-	versionsDir := filepath.Join(absRoot, src.Host, src.Namespace, src.Type)
-	entries, err := os.ReadDir(versionsDir)
+	versionsDir := strings.Join([]string{src.Host, src.Namespace, src.Type}, "/")
+	entries, err := fs.ReadDir(root, versionsDir)
 	if err != nil {
 		return "", false
 	}
@@ -205,17 +219,19 @@ func findLocalProviderBinary(root string, src providerSource, constraint string,
 		if err != nil || !constraintObj.Check(v) {
 			continue
 		}
-		binDir := filepath.Join(versionsDir, entry.Name(), fmt.Sprintf("%s_%s", osName, archName))
-		files, err := os.ReadDir(binDir)
+		binDir := path.Join(versionsDir, entry.Name(), fmt.Sprintf("%s_%s", osName, archName))
+		files, err := fs.ReadDir(root, binDir)
 		if err != nil {
 			continue
 		}
 		for _, f := range files {
-			if f.IsDir() {
+			if !strings.HasPrefix(f.Name(), "terraform-provider-") {
 				continue
 			}
-			if strings.HasPrefix(f.Name(), "terraform-provider-") {
-				candidates = append(candidates, candidate{ver: v, bin: filepath.Join(binDir, f.Name())})
+			bin := path.Join(binDir, f.Name())
+			info, err := fs.Stat(root, bin)
+			if err == nil && info.Mode().IsRegular() {
+				candidates = append(candidates, candidate{ver: v, bin: bin})
 			}
 		}
 	}
@@ -234,12 +250,14 @@ func providerDisplay(src providerSource) string {
 	return fmt.Sprintf("%s/%s", src.Namespace, src.Type)
 }
 
-func (c *PackageCommand) bundleFilename(v string, t time.Time, osName, archName string) string {
-	t = t.UTC()
-	return fmt.Sprintf("terraform_%s-bundle%04d%02d%02d%02d_%s_%s.zip", v, t.Year(), t.Month(), t.Day(), t.Hour(), osName, archName)
+func bundleFilename(name, v string, t time.Time, osName, archName string) string {
+	return fmt.Sprintf("%s_%s-bundle%s_%s_%s.zip", name, v, t.UTC().Format("2006010215"), osName, archName)
 }
 
-func (c *PackageCommand) coreURL(v string, osName, archName string) string {
+func coreURL(name, v, osName, archName string) string {
+	if name == "tofu" {
+		return fmt.Sprintf("%s/v%s/tofu_%s_%s_%s.zip", openTofuReleaseHost, v, v, osName, archName)
+	}
 	return fmt.Sprintf("%s/terraform/%s/terraform_%s_%s_%s.zip", releaseHost, v, v, osName, archName)
 }
 
@@ -292,17 +310,21 @@ func downloadAndExtractProviderArchive(ctx context.Context, src providerSource, 
 	if err := getJSON(ctx, endpoint, &info); err != nil {
 		return err
 	}
-	if !strings.HasPrefix(info.DownloadURL, "https://") {
-		return fmt.Errorf("unexpected non-HTTPS provider download URL")
+	downloadURL, err := url.Parse(info.DownloadURL)
+	if err != nil || checkDistributionURL(downloadURL) != nil {
+		return fmt.Errorf("unexpected non-HTTPS or invalid provider download URL")
 	}
 
 	return downloadAndExtractZip(info.DownloadURL, targetDir)
 }
 
 func getJSON(ctx context.Context, url string, out any) error {
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Transport: distributionTransport, Timeout: 60 * time.Second, CheckRedirect: checkRedirect}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
+		return err
+	}
+	if err := checkDistributionURL(req.URL); err != nil {
 		return err
 	}
 	resp, err := client.Do(req)
@@ -323,7 +345,7 @@ func getJSON(ctx context.Context, url string, out any) error {
 	return nil
 }
 
-func downloadAndExtractZip(url, destDir string) error {
+func downloadAndExtractZip(downloadURL, destDir string) error {
 	tmpFile, err := os.CreateTemp("", "terraform-bundle-*.zip")
 	if err != nil {
 		return err
@@ -332,18 +354,28 @@ func downloadAndExtractZip(url, destDir string) error {
 	defer os.Remove(tmpName)
 	defer tmpFile.Close()
 
-	client := &http.Client{Timeout: 120 * time.Second}
-	resp, err := client.Get(url)
+	client := &http.Client{Transport: distributionTransport, Timeout: 120 * time.Second, CheckRedirect: checkRedirect}
+	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return err
+	}
+	if err := checkDistributionURL(req.URL); err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected HTTP status %d from %s", resp.StatusCode, url)
+		return fmt.Errorf("unexpected HTTP status %d from %s", resp.StatusCode, downloadURL)
 	}
 
 	if _, err := io.Copy(tmpFile, resp.Body); err != nil {
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 
@@ -357,29 +389,29 @@ func extractZip(zipPath, destDir string) error {
 	}
 	defer r.Close()
 
-	destDirAbs, err := filepath.Abs(destDir)
+	root, err := os.OpenRoot(destDir)
 	if err != nil {
 		return err
 	}
+	defer root.Close()
 
 	for _, f := range r.File {
-		if !filepath.IsLocal(f.Name) {
+		entryName, err := filepath.Localize(strings.TrimSuffix(f.Name, "/"))
+		if err != nil || strings.ContainsAny(f.Name, "\\:") {
 			return fmt.Errorf("unsafe zip entry %q", f.Name)
-		}
-		entryName := filepath.Clean(f.Name)
-		target := filepath.Clean(filepath.Join(destDirAbs, entryName))
-		if target != destDirAbs && !strings.HasPrefix(target, destDirAbs+string(filepath.Separator)) {
-			return fmt.Errorf("unsafe zip entry path %q", f.Name)
 		}
 
 		if f.FileInfo().IsDir() {
-			if err := os.MkdirAll(target, 0o755); err != nil {
+			if err := root.MkdirAll(entryName, 0o755); err != nil {
 				return err
 			}
 			continue
 		}
+		if !f.Mode().IsRegular() {
+			return fmt.Errorf("unsafe zip entry type for %q", f.Name)
+		}
 
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		if err := root.MkdirAll(filepath.Dir(entryName), 0o755); err != nil {
 			return err
 		}
 		in, err := f.Open()
@@ -392,7 +424,7 @@ func extractZip(zipPath, destDir string) error {
 		if mode == 0 {
 			mode = 0o755
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+		out, err := root.OpenFile(entryName, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err != nil {
 			in.Close()
 			return err
@@ -414,16 +446,21 @@ func extractZip(zipPath, destDir string) error {
 }
 
 func zipDir(srcDir, outFn string) error {
-	outF, err := os.OpenFile(outFn, os.O_TRUNC|os.O_CREATE|os.O_WRONLY, 0o644)
+	tmpDir, err := os.MkdirTemp(filepath.Dir(outFn), ".terraform-bundle-*")
+	if err != nil {
+		return fmt.Errorf("failed to create %s: %w", outFn, err)
+	}
+	defer os.RemoveAll(tmpDir)
+	tmpArchive := filepath.Join(tmpDir, "bundle.zip")
+	outF, err := os.OpenFile(tmpArchive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		return fmt.Errorf("failed to create %s: %w", outFn, err)
 	}
 	defer outF.Close()
 
 	outZ := zip.NewWriter(outF)
-	defer outZ.Close()
 
-	return filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
+	walkErr := filepath.Walk(srcDir, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -454,10 +491,14 @@ func zipDir(srcDir, outFn string) error {
 		}
 		return nil
 	})
+	if err := errors.Join(walkErr, outZ.Close(), outF.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmpArchive, outFn)
 }
 
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
+func copyFile(root fs.FS, src, dst string) error {
+	in, err := root.Open(src)
 	if err != nil {
 		return err
 	}

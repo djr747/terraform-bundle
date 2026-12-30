@@ -1,16 +1,7 @@
 package main
 
-// integration_test.go validates that terraform-bundle can produce a real
-// bundle archive by calling the public Terraform release & registry servers.
-//
-// These tests are intentionally excluded from normal `go test ./...` runs
-// because they require outbound network access and take significant time.
-//
-// Enable them in two ways:
-//   1. Set the TF_ACC environment variable to any non-empty value:
-//        TF_ACC=1 go test ./... -run Integration
-//   2. Use the -tags integration build tag:
-//        go test -tags integration ./...
+// Integration tests use the public Terraform and OpenTofu release servers
+// and provider registries. Set TF_ACC=1 to enable them.
 
 import (
 	"archive/zip"
@@ -140,41 +131,32 @@ providers {
 	}
 }
 
-// TestIntegration_BundleUsable proves the produced bundle is a complete,
-// offline-usable Terraform distribution — the contract Terraform Enterprise
-// relies on when a bundle zip is registered as a custom Terraform version
-// (README: "Installing a bundle in Terraform Enterprise"): run tasks get a
-// working terraform binary plus provider plugins without registry access.
-//
-//  1. package a bundle (terraform core + null provider) for the host platform
-//  2. extract it and execute the bundled terraform binary (version check)
-//  3. terraform init -plugin-dir=<bundle>/plugins and terraform plan with the
-//     registry made unreachable (dead proxy) — success proves the bundled
-//     provider binaries are installed and executed from the bundle alone.
-//
-// Empirical note (terraform 1.9.8): filesystem_mirror and TF_PLUGIN_CACHE_DIR
-// still request the registry discovery document (.well-known/terraform.json)
-// and fail offline; -plugin-dir resolves providers from a local tree with no
-// registry query at all. The bundle's plugins/ directory is exactly the
-// registry-format tree -plugin-dir consumes:
-// registry.terraform.io/<namespace>/<type>/<version>/<os>_<arch>/.
+// TestIntegration_BundleUsable packages the example for each CLI and uses the
+// extracted provider to run init and plan with registry access disabled.
 func TestIntegration_BundleUsable(t *testing.T) {
 	skipUnlessNetworkAccess(t)
-	if runtime.GOOS == "windows" {
-		t.Skip("executes the extracted terraform binary; windows runners not supported by this test")
+
+	for _, tc := range []struct {
+		binary   string
+		example  string
+		version  string
+		registry string
+	}{
+		{"terraform", "terraform-null.hcl", "1.9.8", "registry.terraform.io"},
+		{"tofu", "opentofu-null.hcl", "1.11.7", "registry.opentofu.org"},
+	} {
+		t.Run(tc.binary, func(t *testing.T) {
+			configSrc, err := os.ReadFile(filepath.Join("examples", tc.example))
+			if err != nil {
+				t.Fatal(err)
+			}
+			testBundleUsable(t, configSrc, tc.binary, tc.version, tc.registry)
+		})
 	}
-
-	configSrc := []byte(`
-terraform {
-  version = "1.9.8"
 }
-providers {
-  null = {
-    versions = ["3.2.3"]
-  }
-}
-`)
 
+func testBundleUsable(t *testing.T, configSrc []byte, binary, version, registry string) {
+	t.Helper()
 	outDir := t.TempDir()
 	bundlePath, stdout, stderr := runBundlePackage(t, configSrc, outDir, runtime.GOOS, runtime.GOARCH)
 	if stderr != "" {
@@ -191,18 +173,25 @@ providers {
 		t.Fatalf("failed extracting bundle: %v", err)
 	}
 
-	terraformBin := filepath.Join(extractDir, "terraform")
-	if _, err := os.Stat(terraformBin); err != nil {
-		t.Fatalf("bundled terraform binary missing from archive: %v", err)
+	if !strings.HasPrefix(filepath.Base(bundlePath), binary+"_"+version+"-bundle") {
+		t.Fatalf("unexpected bundle archive name: %s", bundlePath)
+	}
+	executable := filepath.Join(extractDir, binary)
+	if runtime.GOOS == "windows" {
+		executable += ".exe"
+	}
+	providerDir := filepath.Join(extractDir, "plugins", registry, "hashicorp", "null", "3.2.3", runtime.GOOS+"_"+runtime.GOARCH)
+	if _, err := os.Stat(providerDir); err != nil {
+		t.Fatalf("expected provider directory %s: %v", providerDir, err)
 	}
 
 	// The bundled core binary executes and reports the configured version.
-	out, err := runCmd(t, terraformBin, []string{"version"}, "", nil)
+	out, err := runCmd(t, executable, []string{"version"}, "", nil)
 	if err != nil {
-		t.Fatalf("bundled terraform version failed: %v\n%s", err, out)
+		t.Fatalf("bundled CLI version failed: %v\n%s", err, out)
 	}
-	if !strings.Contains(out, "v1.9.8") {
-		t.Errorf("expected bundled terraform to report v1.9.8; got:\n%s", out)
+	if !strings.Contains(out, "v"+version) {
+		t.Errorf("expected bundled CLI to report v%s; got:\n%s", version, out)
 	}
 
 	// Offline init + plan against the bundled provider.
@@ -227,20 +216,18 @@ resource "null_resource" "test" {
 		t.Fatal(err)
 	}
 
-	// Dead proxy: any registry contact fails immediately. Signature
-	// verification is skipped because the signing keys live on the registry.
+	// A dead proxy makes registry contact fail immediately.
 	offline := map[string]string{
-		"HTTP_PROXY":              "http://127.0.0.1:9",
-		"HTTPS_PROXY":             "http://127.0.0.1:9",
-		"http_proxy":              "http://127.0.0.1:9",
-		"https_proxy":             "http://127.0.0.1:9",
-		"NO_PROXY":                "",
-		"no_proxy":                "",
-		"TF_SKIP_PROVIDER_VERIFY": "1",
+		"HTTP_PROXY":  "http://127.0.0.1:9",
+		"HTTPS_PROXY": "http://127.0.0.1:9",
+		"http_proxy":  "http://127.0.0.1:9",
+		"https_proxy": "http://127.0.0.1:9",
+		"NO_PROXY":    "",
+		"no_proxy":    "",
 	}
 
 	pluginsDir := filepath.Join(extractDir, "plugins")
-	initOut, err := runCmd(t, terraformBin, []string{"init", "-input=false", "-no-color", "-plugin-dir=" + pluginsDir}, workDir, offline)
+	initOut, err := runCmd(t, executable, []string{"init", "-input=false", "-no-color", "-plugin-dir=" + pluginsDir}, workDir, offline)
 	if err != nil {
 		t.Fatalf("offline init from bundle failed: %v\n%s", err, initOut)
 	}
@@ -248,7 +235,7 @@ resource "null_resource" "test" {
 		t.Errorf("expected provider installed from the bundle; got:\n%s", initOut)
 	}
 
-	planOut, err := runCmd(t, terraformBin, []string{"plan", "-input=false", "-no-color"}, workDir, offline)
+	planOut, err := runCmd(t, executable, []string{"plan", "-input=false", "-no-color"}, workDir, offline)
 	if err != nil {
 		t.Fatalf("offline plan from bundle failed: %v\n%s", err, planOut)
 	}
@@ -331,7 +318,7 @@ func runBundlePackageWithPluginDir(t *testing.T, configSrc []byte, outDir, osNam
 		t.Fatal(err)
 	}
 	for _, e := range entries {
-		if strings.HasSuffix(e.Name(), ".zip") && strings.Contains(e.Name(), "terraform_") {
+		if strings.HasSuffix(e.Name(), ".zip") {
 			bundlePath = filepath.Join(outDir, e.Name())
 			break
 		}

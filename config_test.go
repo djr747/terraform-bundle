@@ -20,7 +20,7 @@ func TestParseProviderSourceHostValidation(t *testing.T) {
 		"1:2:3/x/y",           // multiple colons
 	}
 	for _, src := range bad {
-		if _, err := parseProviderSource("test", src); err == nil {
+		if _, err := parseProviderSource("test", src, terraformRegistry); err == nil {
 			t.Errorf("parseProviderSource(%q): expected error, got nil", src)
 		}
 	}
@@ -32,7 +32,7 @@ func TestParseProviderSourceHostValidation(t *testing.T) {
 		"registry.terraform.io/hashicorp/null",
 	}
 	for _, src := range good {
-		if _, err := parseProviderSource("test", src); err != nil {
+		if _, err := parseProviderSource("test", src, terraformRegistry); err != nil {
 			t.Errorf("parseProviderSource(%q): unexpected error: %v", src, err)
 		}
 	}
@@ -77,7 +77,7 @@ func TestLoadConfigRejectsPre013(t *testing.T) {
 }
 
 func TestParseProviderSourceDefaults(t *testing.T) {
-	s, err := parseProviderSource("aws", "")
+	s, err := parseProviderSource("aws", "", terraformRegistry)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -237,7 +237,7 @@ providers {
 // ---------------------------------------------------------------------------
 
 func TestValidate_emptyVersion(t *testing.T) {
-	cfg := &Config{Terraform: TerraformConfig{Version: ""}}
+	cfg := &Config{Terraform: CoreConfig{Version: ""}}
 	err := cfg.validate()
 	if err == nil {
 		t.Fatal("expected error for empty version")
@@ -248,7 +248,7 @@ func TestValidate_emptyVersion(t *testing.T) {
 }
 
 func TestValidate_invalidVersionFormat(t *testing.T) {
-	cfg := &Config{Terraform: TerraformConfig{Version: "not-a-valid-version!!!"}}
+	cfg := &Config{Terraform: CoreConfig{Version: "not-a-valid-version!!!"}}
 	err := cfg.validate()
 	if err == nil {
 		t.Fatal("expected error for invalid version format")
@@ -259,7 +259,7 @@ func TestValidate_invalidVersionFormat(t *testing.T) {
 }
 
 func TestValidate_pre013Version(t *testing.T) {
-	cfg := &Config{Terraform: TerraformConfig{Version: "0.12.0"}}
+	cfg := &Config{Terraform: CoreConfig{Version: "0.12.0"}}
 	err := cfg.validate()
 	if err == nil {
 		t.Fatal("expected error for pre-0.13 version")
@@ -271,7 +271,7 @@ func TestValidate_pre013Version(t *testing.T) {
 
 func TestValidate_emptyProviderVersions(t *testing.T) {
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.0.0"},
+		Terraform: CoreConfig{Version: "1.0.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{}},
 		},
@@ -287,7 +287,7 @@ func TestValidate_emptyProviderVersions(t *testing.T) {
 
 func TestValidate_invalidVersionConstraint(t *testing.T) {
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.0.0"},
+		Terraform: CoreConfig{Version: "1.0.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{"!invalid!"}},
 		},
@@ -300,7 +300,7 @@ func TestValidate_invalidVersionConstraint(t *testing.T) {
 
 func TestValidate_invalidProviderSource(t *testing.T) {
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.0.0"},
+		Terraform: CoreConfig{Version: "1.0.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {
 				Versions: []string{"1.0.0"},
@@ -316,7 +316,7 @@ func TestValidate_invalidProviderSource(t *testing.T) {
 
 func TestValidate_nilProviders(t *testing.T) {
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.0.0"},
+		Terraform: CoreConfig{Version: "1.0.0"},
 		Providers: nil,
 	}
 	err := cfg.validate()
@@ -333,7 +333,7 @@ func TestValidate_nilProviders(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestParseProviderSource_twoPartSource(t *testing.T) {
-	s, err := parseProviderSource("myprovider", "myorg/myprovider")
+	s, err := parseProviderSource("myprovider", "myorg/myprovider", terraformRegistry)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -343,7 +343,7 @@ func TestParseProviderSource_twoPartSource(t *testing.T) {
 }
 
 func TestParseProviderSource_threePartSource(t *testing.T) {
-	s, err := parseProviderSource("myprovider", "example.com/myorg/myprovider")
+	s, err := parseProviderSource("myprovider", "example.com/myorg/myprovider", terraformRegistry)
 	if err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
@@ -353,7 +353,7 @@ func TestParseProviderSource_threePartSource(t *testing.T) {
 }
 
 func TestParseProviderSource_emptyHost(t *testing.T) {
-	_, err := parseProviderSource("myprovider", " /myorg/myprovider")
+	_, err := parseProviderSource("myprovider", " /myorg/myprovider", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for empty host segment")
 	}
@@ -363,7 +363,7 @@ func TestParseProviderSource_emptyHost(t *testing.T) {
 }
 
 func TestParseProviderSource_invalidNamespaceTwoPart(t *testing.T) {
-	_, err := parseProviderSource("myprovider", "invalid ns/myprovider")
+	_, err := parseProviderSource("myprovider", "invalid ns/myprovider", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for invalid namespace in 2-part source")
 	}
@@ -373,7 +373,7 @@ func TestParseProviderSource_invalidNamespaceTwoPart(t *testing.T) {
 }
 
 func TestParseProviderSource_invalidTypeTwoPart(t *testing.T) {
-	_, err := parseProviderSource("myprovider", "myorg/invalid type")
+	_, err := parseProviderSource("myprovider", "myorg/invalid type", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for invalid type in 2-part source")
 	}
@@ -383,7 +383,7 @@ func TestParseProviderSource_invalidTypeTwoPart(t *testing.T) {
 }
 
 func TestParseProviderSource_tooManyParts(t *testing.T) {
-	_, err := parseProviderSource("myprovider", "a/b/c/d")
+	_, err := parseProviderSource("myprovider", "a/b/c/d", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for too many source parts")
 	}
@@ -393,7 +393,7 @@ func TestParseProviderSource_tooManyParts(t *testing.T) {
 }
 
 func TestParseProviderSource_onePart(t *testing.T) {
-	_, err := parseProviderSource("myprovider", "justonepart")
+	_, err := parseProviderSource("myprovider", "justonepart", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for single-part source")
 	}
@@ -403,7 +403,7 @@ func TestParseProviderSource_onePart(t *testing.T) {
 }
 
 func TestParseProviderSource_threePartInvalidNamespace(t *testing.T) {
-	_, err := parseProviderSource("myprovider", "example.com/invalid ns/myprovider")
+	_, err := parseProviderSource("myprovider", "example.com/invalid ns/myprovider", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for invalid namespace in 3-part source")
 	}
@@ -413,7 +413,7 @@ func TestParseProviderSource_threePartInvalidNamespace(t *testing.T) {
 }
 
 func TestParseProviderSource_threePartInvalidType(t *testing.T) {
-	_, err := parseProviderSource("myprovider", "example.com/myorg/invalid type")
+	_, err := parseProviderSource("myprovider", "example.com/myorg/invalid type", terraformRegistry)
 	if err == nil {
 		t.Fatal("expected error for invalid type in 3-part source")
 	}
@@ -499,5 +499,43 @@ func TestValidateProviderToken_invalid(t *testing.T) {
 func TestValidateProviderToken_startsWithUnderscore(t *testing.T) {
 	if err := validateProviderToken("_bad", "test"); err == nil {
 		t.Fatal("expected error for token starting with underscore")
+	}
+}
+
+func TestLoadConfigOpenTofu(t *testing.T) {
+	cfg, err := LoadConfigFile("examples/opentofu-null.hcl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	name, display, release, registry := cfg.core()
+	if name != "tofu" || display != "OpenTofu" || release != "1.11.7" || registry != "registry.opentofu.org" {
+		t.Fatalf("unexpected OpenTofu core: %s %s %s %s", name, display, release, registry)
+	}
+	for _, tc := range []struct {
+		source string
+		want   providerSource
+	}{
+		{"", providerSource{registry, "hashicorp", "null"}},
+		{"someorg/null", providerSource{registry, "someorg", "null"}},
+		{"registry.terraform.io/hashicorp/null", providerSource{terraformRegistry, "hashicorp", "null"}},
+	} {
+		got, err := parseProviderSource("null", tc.source, registry)
+		if err != nil || got != tc.want {
+			t.Errorf("source %q: got %+v, %v, want %+v", tc.source, got, err, tc.want)
+		}
+	}
+}
+
+func TestLoadConfigRejectsInvalidCore(t *testing.T) {
+	for _, src := range []string{
+		`opentofu { version = null }`,
+		`opentofu { version = "1.5.0" }`,
+		`opentofu { version = ">= 1.6.0" }`,
+		"opentofu { version = \"1.11.7\" }\nterraform { version = \"1.9.8\" }",
+		"opentofu { version = \"\" }\nopentofu { version = \"1.11.7\" }",
+	} {
+		if _, err := LoadConfig([]byte(src), "test.hcl"); err == nil {
+			t.Errorf("expected invalid config to be rejected: %s", src)
+		}
 	}
 }

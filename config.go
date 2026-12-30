@@ -14,16 +14,28 @@ import (
 )
 
 var minTerraformVersion = version.Must(version.NewVersion("0.13.0"))
+var minOpenTofuVersion = version.Must(version.NewVersion("1.6.0"))
+
+const terraformRegistry = "registry.terraform.io"
+const openTofuRegistry = "registry.opentofu.org"
 
 var providerTokenPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]*$`)
 
 type Config struct {
-	Terraform TerraformConfig
+	Terraform CoreConfig
+	OpenTofu  *CoreConfig
 	Providers map[string]ProviderConfig
 }
 
-type TerraformConfig struct {
+type CoreConfig struct {
 	Version string
+}
+
+func (c *Config) core() (name, display, release, registry string) {
+	if c.OpenTofu != nil {
+		return "tofu", "OpenTofu", c.OpenTofu.Version, openTofuRegistry
+	}
+	return "terraform", "Terraform", c.Terraform.Version, terraformRegistry
 }
 
 type ProviderConfig struct {
@@ -44,22 +56,31 @@ func LoadConfig(src []byte, filename string) (*Config, error) {
 	}
 
 	cfg := &Config{Providers: make(map[string]ProviderConfig)}
+	coreSeen := ""
 
 	for _, block := range body.Blocks {
 		switch block.Type {
-		case "terraform":
-			if cfg.Terraform.Version != "" {
-				return nil, fmt.Errorf("terraform block must appear only once")
+		case "terraform", "opentofu":
+			if coreSeen == block.Type {
+				return nil, fmt.Errorf("%s block must appear only once", block.Type)
 			}
+			if coreSeen != "" {
+				return nil, fmt.Errorf("choose either a terraform or an opentofu block")
+			}
+			coreSeen = block.Type
 			verAttr, ok := block.Body.Attributes["version"]
 			if !ok {
-				return nil, fmt.Errorf("terraform.version is required")
+				return nil, fmt.Errorf("%s.version is required", block.Type)
 			}
 			v, err := literalString(verAttr.Expr)
 			if err != nil {
-				return nil, fmt.Errorf("terraform.version: %w", err)
+				return nil, fmt.Errorf("%s.version: %w", block.Type, err)
 			}
-			cfg.Terraform.Version = v
+			if block.Type == "opentofu" {
+				cfg.OpenTofu = &CoreConfig{Version: v}
+			} else {
+				cfg.Terraform.Version = v
+			}
 		case "providers":
 			for name, attr := range block.Body.Attributes {
 				p, err := decodeProviderConfig(attr.Expr)
@@ -87,15 +108,21 @@ func LoadConfigFile(filename string) (*Config, error) {
 }
 
 func (c *Config) validate() error {
-	if c.Terraform.Version == "" {
-		return fmt.Errorf("terraform.version is required")
+	_, display, release, registry := c.core()
+	block := strings.ToLower(display)
+	if release == "" {
+		return fmt.Errorf("%s.version is required", block)
 	}
 
-	v, err := version.NewVersion(c.Terraform.Version)
+	v, err := version.NewVersion(release)
 	if err != nil {
-		return fmt.Errorf("terraform.version: %s", err)
+		return fmt.Errorf("%s.version: %s", block, err)
 	}
-	if v.LessThan(minTerraformVersion) {
+	if c.OpenTofu != nil {
+		if v.LessThan(minOpenTofuVersion) || v.String() != release {
+			return fmt.Errorf("opentofu.version must be an exact version written as published (1.6.0 or later)")
+		}
+	} else if v.LessThan(minTerraformVersion) {
 		return fmt.Errorf("this version of terraform-bundle can only build bundles for Terraform v0.13 and later")
 	}
 
@@ -113,7 +140,7 @@ func (c *Config) validate() error {
 			}
 		}
 
-		_, err := parseProviderSource(name, p.Source)
+		_, err := parseProviderSource(name, p.Source, registry)
 		if err != nil {
 			return fmt.Errorf("providers.%s: %s", name, err)
 		}
@@ -142,7 +169,7 @@ func decodeProviderConfig(expr hclsyntax.Expression) (ProviderConfig, error) {
 		iter := versionsVal.ElementIterator()
 		for iter.Next() {
 			_, item := iter.Element()
-			if item.Type() != cty.String {
+			if item.IsNull() || item.Type() != cty.String {
 				return ProviderConfig{}, fmt.Errorf("versions entries must be strings")
 			}
 			cfg.Versions = append(cfg.Versions, item.AsString())
@@ -167,7 +194,7 @@ func literalString(expr hclsyntax.Expression) (string, error) {
 	if diags.HasErrors() {
 		return "", errors.New(diags.Error())
 	}
-	if val.Type() != cty.String {
+	if val.IsNull() || val.Type() != cty.String {
 		return "", fmt.Errorf("must be a string")
 	}
 	return val.AsString(), nil
@@ -179,9 +206,12 @@ type providerSource struct {
 	Type      string
 }
 
-func parseProviderSource(defaultName, source string) (providerSource, error) {
+func parseProviderSource(defaultName, source, registry string) (providerSource, error) {
 	if source == "" {
-		return providerSource{Host: "registry.terraform.io", Namespace: "hashicorp", Type: defaultName}, nil
+		if err := validateProviderToken(defaultName, "type"); err != nil {
+			return providerSource{}, err
+		}
+		return providerSource{Host: registry, Namespace: "hashicorp", Type: defaultName}, nil
 	}
 
 	parts := strings.Split(source, "/")
@@ -193,7 +223,7 @@ func parseProviderSource(defaultName, source string) (providerSource, error) {
 		if err := validateProviderToken(parts[1], "type"); err != nil {
 			return providerSource{}, err
 		}
-		return providerSource{Host: "registry.terraform.io", Namespace: parts[0], Type: parts[1]}, nil
+		return providerSource{Host: registry, Namespace: parts[0], Type: parts[1]}, nil
 	case 3:
 		if err := validateProviderHost(parts[0]); err != nil {
 			return providerSource{}, err
