@@ -68,18 +68,14 @@ func LoadConfig(src []byte, filename string) (*Config, error) {
 				return nil, fmt.Errorf("choose either a terraform or an opentofu block")
 			}
 			coreSeen = block.Type
-			verAttr, ok := block.Body.Attributes["version"]
-			if !ok {
-				return nil, fmt.Errorf("%s.version is required", block.Type)
-			}
-			v, err := literalString(verAttr.Expr)
+			core, err := decodeCoreConfig(block)
 			if err != nil {
-				return nil, fmt.Errorf("%s.version: %w", block.Type, err)
+				return nil, err
 			}
 			if block.Type == "opentofu" {
-				cfg.OpenTofu = &CoreConfig{Version: v}
+				cfg.OpenTofu = &core
 			} else {
-				cfg.Terraform.Version = v
+				cfg.Terraform = core
 			}
 		case "providers":
 			for name, attr := range block.Body.Attributes {
@@ -131,22 +127,39 @@ func (c *Config) validate() error {
 	}
 
 	for name, p := range c.Providers {
-		if len(p.Versions) == 0 {
-			return fmt.Errorf("provider.%s: required \"versions\" argument not found", name)
-		}
-		for _, constraint := range p.Versions {
-			if _, err := version.NewConstraint(constraint); err != nil {
-				return fmt.Errorf("providers.%s: %s", name, err)
-			}
-		}
-
-		_, err := parseProviderSource(name, p.Source, registry)
-		if err != nil {
-			return fmt.Errorf("providers.%s: %s", name, err)
+		if err := p.validate(name, registry); err != nil {
+			return err
 		}
 	}
 
 	return nil
+}
+
+func (p ProviderConfig) validate(name, registry string) error {
+	if len(p.Versions) == 0 {
+		return fmt.Errorf("provider.%s: required \"versions\" argument not found", name)
+	}
+	for _, constraint := range p.Versions {
+		if _, err := version.NewConstraint(constraint); err != nil {
+			return fmt.Errorf("providers.%s: %s", name, err)
+		}
+	}
+	if _, err := parseProviderSource(name, p.Source, registry); err != nil {
+		return fmt.Errorf("providers.%s: %s", name, err)
+	}
+	return nil
+}
+
+func decodeCoreConfig(block *hclsyntax.Block) (CoreConfig, error) {
+	attr, ok := block.Body.Attributes["version"]
+	if !ok {
+		return CoreConfig{}, fmt.Errorf("%s.version is required", block.Type)
+	}
+	release, err := literalString(attr.Expr)
+	if err != nil {
+		return CoreConfig{}, fmt.Errorf("%s.version: %w", block.Type, err)
+	}
+	return CoreConfig{Version: release}, nil
 }
 
 func decodeProviderConfig(expr hclsyntax.Expression) (ProviderConfig, error) {

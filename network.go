@@ -30,14 +30,12 @@ func newDistributionTransport() *http.Transport {
 	return transport
 }
 
-var globalIPv6 = netip.MustParsePrefix("2000::/3")
-
 //go:embed restricted-networks.txt
 var restrictedNetworksFile string
 
-var restrictedNetworks = loadRestrictedNetworks()
+var globalIPv6, restrictedNetworks = loadNetworkPrefixes()
 
-func loadRestrictedNetworks() []netip.Prefix {
+func loadNetworkPrefixes() (netip.Prefix, []netip.Prefix) {
 	var prefixes []netip.Prefix
 	for _, line := range strings.Split(restrictedNetworksFile, "\n") {
 		line = strings.TrimSpace(line)
@@ -45,7 +43,8 @@ func loadRestrictedNetworks() []netip.Prefix {
 			prefixes = append(prefixes, netip.MustParsePrefix(line))
 		}
 	}
-	return prefixes
+	// The first entry is the IPv6 global unicast range; the rest are exclusions.
+	return prefixes[0], prefixes[1:]
 }
 
 func distributionGET(ctx context.Context, endpoint string, timeout time.Duration) (*http.Response, error) {
@@ -60,7 +59,7 @@ func distributionGET(ctx context.Context, endpoint string, timeout time.Duration
 	return client.Do(req)
 }
 
-func checkDialAddress(_ string, address string, _ syscall.RawConn) error {
+func checkDialAddress(_, address string, _ syscall.RawConn) error {
 	host, _, err := net.SplitHostPort(address)
 	if err != nil {
 		return err

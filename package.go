@@ -190,7 +190,7 @@ func (c *PackageCommand) installProviders(workDir string, config *Config, osName
 	return nil
 }
 
-func findLocalProviderBinary(root fs.FS, src providerSource, constraint string, osName, archName string) (string, bool) {
+func findLocalProviderBinary(root fs.FS, src providerSource, constraint, osName, archName string) (string, bool) {
 	if root == nil {
 		return "", false
 	}
@@ -219,19 +219,8 @@ func findLocalProviderBinary(root fs.FS, src providerSource, constraint string, 
 			continue
 		}
 		binDir := path.Join(versionsDir, entry.Name(), fmt.Sprintf("%s_%s", osName, archName))
-		files, err := fs.ReadDir(root, binDir)
-		if err != nil {
-			continue
-		}
-		for _, f := range files {
-			if !strings.HasPrefix(f.Name(), "terraform-provider-") {
-				continue
-			}
-			bin := path.Join(binDir, f.Name())
-			info, err := fs.Stat(root, bin)
-			if err == nil && info.Mode().IsRegular() {
-				candidates = append(candidates, candidate{ver: v, bin: bin})
-			}
+		if bin := localProviderInDir(root, binDir); bin != "" {
+			candidates = append(candidates, candidate{ver: v, bin: bin})
 		}
 	}
 
@@ -243,6 +232,24 @@ func findLocalProviderBinary(root fs.FS, src providerSource, constraint string, 
 		return candidates[i].ver.GreaterThan(candidates[j].ver)
 	})
 	return candidates[0].bin, true
+}
+
+func localProviderInDir(root fs.FS, dir string) string {
+	files, err := fs.ReadDir(root, dir)
+	if err != nil {
+		return ""
+	}
+	for _, file := range files {
+		if !strings.HasPrefix(file.Name(), "terraform-provider-") {
+			continue
+		}
+		bin := path.Join(dir, file.Name())
+		info, err := fs.Stat(root, bin)
+		if err == nil && info.Mode().IsRegular() {
+			return bin
+		}
+	}
+	return ""
 }
 
 func providerDisplay(src providerSource) string {

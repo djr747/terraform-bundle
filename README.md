@@ -300,8 +300,11 @@ TF_ACC=1 go test -v -timeout 15m -run TestIntegration_ ./...
 The Snyk jobs use the repository's `SNYK_TOKEN` secret, which needs access
 to the organization configured in [CI](.github/workflows/ci.yml).
 The Open Source scan tests `go.mod` and uses the repository URL and default
-branch to select the monitored target's policies. The Code scan analyzes the
-checked-out repository and publishes its SARIF to GitHub.
+branch to select the monitored target's policies. Pushes to the default
+branch also update the [Snyk CLI monitor project](https://app.snyk.io/org/djr747/projects)
+using the public repository URL. The Code scan analyzes the
+checked-out repository and publishes its SARIF to GitHub. Pull requests report
+medium and higher findings. Push scans fail at high severity.
 
 ## CI/CD
 

@@ -1,3 +1,7 @@
+# IPv6 global unicast prefix. All subsequent entries are exclusions.
+# https://www.iana.org/assignments/ipv6-unicast-address-assignments/
+2000::/3
+
 # Special-purpose IPs that Go's IsGlobalUnicast can accept.
 # https://www.iana.org/assignments/iana-ipv4-special-registry/
 # https://www.iana.org/assignments/iana-ipv6-special-registry/

@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Override the vulnerable transitive Goldmark version with v1.8.8 (CVE-2026-5160).
 - Restrict registry and archive requests to direct HTTPS connections to public
   addresses. Apply the same policy to redirects and check the resolved address
   at connection time (CWE-918).

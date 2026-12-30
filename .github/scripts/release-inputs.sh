@@ -1,10 +1,11 @@
 # Shell helpers shared by release readiness and the release workflow.
 
 valid_release_version() {
+  local version="$1"
   local core='(0|[1-9][0-9]*)'
   local identifier='(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)'
   local pattern="^${core}\\.${core}\\.${core}(-${identifier}(\\.${identifier})*)?$"
-  if ! [[ "$1" =~ $pattern ]]; then
+  if ! [[ "$version" =~ $pattern ]]; then
     echo "::error::Invalid release version format" >&2
     return 1
   fi

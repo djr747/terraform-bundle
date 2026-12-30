@@ -20,3 +20,9 @@ require (
 	golang.org/x/text v0.45.0 // indirect
 	golang.org/x/tools v0.54.0 // indirect
 )
+
+// x/tools still selects a Goldmark version affected by CVE-2026-5160.
+replace github.com/yuin/goldmark v1.4.13 => github.com/yuin/goldmark v1.8.8
+
+// Keep go-cty's test dependency on the latest MessagePack v5 release.
+replace github.com/vmihailenco/msgpack/v5 v5.3.5 => github.com/vmihailenco/msgpack/v5 v5.4.1
