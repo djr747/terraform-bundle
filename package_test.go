@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,11 +21,33 @@ import (
 	"github.com/hashicorp/go-version"
 )
 
-func useTestDistributionTransport(t *testing.T, transport http.RoundTripper) {
+func newTestDistributionServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
 	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test certificate covers example.com. Route that hostname to the
+	// test listener while exercising the production URL checks.
+	server.URL = "https://" + net.JoinHostPort("example.com", port)
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || host != "example.com" {
+			return nil, fmt.Errorf("unexpected test server address %q", address)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
 	original := distributionTransport
 	distributionTransport = transport
-	t.Cleanup(func() { distributionTransport = original })
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		distributionTransport = original
+	})
+	return server
 }
 
 func mockTerraformRelease(t *testing.T, status int) {
@@ -33,12 +56,10 @@ func mockTerraformRelease(t *testing.T, status int) {
 	if status == http.StatusOK {
 		archive = makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
 	}
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(status)
 		w.Write(archive)
-	}))
-	t.Cleanup(server.Close)
-	useTestDistributionTransport(t, server.Client().Transport)
+	})
 
 	original := releaseHost
 	releaseHost = server.URL
@@ -577,11 +598,9 @@ func TestExtractZip_specialModeBitsStripped(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestGetJSON_success(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"key": "value"})
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	var result map[string]string
 	if err := getJSON(context.Background(), ts.URL, &result); err != nil {
@@ -593,12 +612,10 @@ func TestGetJSON_success(t *testing.T) {
 }
 
 func TestGetJSON_non200(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte("not found"))
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	var result map[string]string
 	err := getJSON(context.Background(), ts.URL, &result)
@@ -611,11 +628,9 @@ func TestGetJSON_non200(t *testing.T) {
 }
 
 func TestGetJSON_invalidJSON(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("not-json!!!"))
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	var result map[string]string
 	if err := getJSON(context.Background(), ts.URL, &result); err == nil {
@@ -637,12 +652,10 @@ func TestGetJSON_badURL(t *testing.T) {
 
 func TestDownloadAndExtractZip_success(t *testing.T) {
 	zipBytes := makeZipBytes(t, map[string]string{"file.txt": "hello"})
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	destDir := t.TempDir()
 	if err := downloadAndExtractZip(ts.URL+"/test.zip", destDir); err != nil {
@@ -654,11 +667,9 @@ func TestDownloadAndExtractZip_success(t *testing.T) {
 }
 
 func TestDownloadAndExtractZip_non200(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	err := downloadAndExtractZip(ts.URL+"/test.zip", t.TempDir())
 	if err == nil {
@@ -681,13 +692,11 @@ func TestDownloadAndExtractZip_badURL(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestResolveProviderVersion_success(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"versions":[`+
 			`{"version":"2.0.0","platforms":[{"os":"linux","arch":"amd64"}]},`+
 			`{"version":"1.5.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -705,12 +714,10 @@ func TestResolveProviderVersion_success(t *testing.T) {
 }
 
 func TestResolveProviderVersion_noMatch(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		// Version exists but only for windows, not linux
 		io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"windows","arch":"amd64"}]}]}`)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -726,12 +733,10 @@ func TestResolveProviderVersion_noMatch(t *testing.T) {
 }
 
 func TestResolveProviderVersion_httpError(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte("not found"))
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -745,13 +750,11 @@ func TestResolveProviderVersion_httpError(t *testing.T) {
 
 func TestResolveProviderVersion_skipInvalidVersion(t *testing.T) {
 	// Server returns a mix of invalid and valid semver; the invalid one is skipped.
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"versions":[`+
 			`{"version":"not-semver","platforms":[{"os":"linux","arch":"amd64"}]},`+
 			`{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -771,13 +774,11 @@ func TestResolveProviderVersion_skipInvalidVersion(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestDownloadAndExtractProviderArchive_nonHTTPSDownloadURL(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{
 			"download_url": "http://example.com/provider.zip", // non-HTTPS
 		})
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "ns", Type: "mytype"}
@@ -796,7 +797,7 @@ func TestDownloadAndExtractProviderArchive_success(t *testing.T) {
 
 	// The server handles both the metadata request and the zip download.
 	var tsURL *url.URL
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/download/linux/amd64") {
 			json.NewEncoder(w).Encode(map[string]string{
 				"download_url": "https://" + tsURL.Host + "/provider.zip",
@@ -805,9 +806,7 @@ func TestDownloadAndExtractProviderArchive_success(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 	parsed, _ := url.Parse(ts.URL)
 	tsURL = parsed
 
@@ -988,7 +987,7 @@ func TestInstallProviders_remoteProvider(t *testing.T) {
 	const binary = "terraform-provider-myprovider_v1.0.0_x5"
 	archive := makeZipBytes(t, map[string]string{binary: "fake binary"})
 
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.HasSuffix(r.URL.Path, "/versions"):
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
@@ -1001,9 +1000,7 @@ func TestInstallProviders_remoteProvider(t *testing.T) {
 		default:
 			http.NotFound(w, r)
 		}
-	}))
-	t.Cleanup(server.Close)
-	useTestDistributionTransport(t, server.Client().Transport)
+	})
 	hostname := strings.TrimPrefix(server.URL, "https://")
 
 	for _, tc := range []struct {
@@ -1079,11 +1076,9 @@ func TestInstallProviders_resolveVersionError(t *testing.T) {
 
 	emptyRoot := t.TempDir()
 
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	cfg := &Config{
@@ -1112,15 +1107,13 @@ func TestInstallProviders_downloadError(t *testing.T) {
 	emptyRoot := t.TempDir()
 
 	// Version query succeeds but the download endpoint returns 404.
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/versions") {
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	cfg := &Config{
@@ -1216,7 +1209,7 @@ func TestFindLocalProviderBinary_dirEntryInBinaryDir(t *testing.T) {
 
 func TestGetJSON_clientDoError(t *testing.T) {
 	// Start a server, grab its URL, then close it so the connection is refused.
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {})
 	tsURL := ts.URL
 	ts.Close()
 
@@ -1266,22 +1259,19 @@ func TestPackageCommandRun_installProvidersError(t *testing.T) {
 
 	// Core download serves a valid zip.
 	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake"})
-	coreTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	coreTS := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(zipBytes)
-	}))
-	defer coreTS.Close()
+	})
 
 	origReleaseHost := releaseHost
 	releaseHost = coreTS.URL
 	t.Cleanup(func() { releaseHost = origReleaseHost })
 
 	// Provider registry returns 404 to trigger installProviders error.
-	provTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	provTS := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer provTS.Close()
-	useTestDistributionTransport(t, provTS.Client().Transport)
+	})
 	provTSURL, _ := url.Parse(provTS.URL)
 
 	// Empty plugin dir so no local binary is found.
@@ -1548,15 +1538,13 @@ func TestInstallProviders_remoteMkdirError(t *testing.T) {
 
 	emptyRoot := t.TempDir()
 
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/versions") {
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 

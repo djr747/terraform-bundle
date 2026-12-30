@@ -78,12 +78,8 @@ func LoadConfig(src []byte, filename string) (*Config, error) {
 				cfg.Terraform = core
 			}
 		case "providers":
-			for name, attr := range block.Body.Attributes {
-				p, err := decodeProviderConfig(attr.Expr)
-				if err != nil {
-					return nil, fmt.Errorf("providers.%s: %w", name, err)
-				}
-				cfg.Providers[name] = p
+			if err := cfg.loadProviders(block); err != nil {
+				return nil, err
 			}
 		}
 	}
@@ -93,6 +89,17 @@ func LoadConfig(src []byte, filename string) (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func (c *Config) loadProviders(block *hclsyntax.Block) error {
+	for name, attr := range block.Body.Attributes {
+		provider, err := decodeProviderConfig(attr.Expr)
+		if err != nil {
+			return fmt.Errorf("providers.%s: %w", name, err)
+		}
+		c.Providers[name] = provider
+	}
+	return nil
 }
 
 func LoadConfigFile(filename string) (*Config, error) {

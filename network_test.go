@@ -27,18 +27,17 @@ func TestDistributionDialAddressPolicy(t *testing.T) {
 }
 
 func TestDistributionClientsRejectLoopback(t *testing.T) {
-	const endpoint = "https://127.0.0.1:1"
 	var metadata providerDownloadResponse
-	if err := getJSON(context.Background(), endpoint, &metadata); err == nil || !strings.Contains(err.Error(), "require a public IP address") {
+	if err := getJSON(context.Background(), "https://localhost:1", &metadata); err == nil || !strings.Contains(err.Error(), "require a public IP address") {
 		t.Errorf("registry request returned %v", err)
 	}
-	if err := downloadAndExtractZip(endpoint, t.TempDir()); err == nil || !strings.Contains(err.Error(), "require a public IP address") {
+	if err := downloadAndExtractZip("https://127.0.0.1:1", t.TempDir()); err == nil || !strings.Contains(err.Error(), "require a public IP address") {
 		t.Errorf("archive request returned %v", err)
 	}
 }
 
-func TestDistributionRedirectRequiresHTTPS(t *testing.T) {
-	for _, target := range []string{"http://example.com/file.zip", "https://user@example.com/file.zip"} {
+func TestDistributionRedirectRejectsUnsafeDestinations(t *testing.T) {
+	for _, target := range []string{"http://example.com/file.zip", "https://user@example.com/file.zip", "https://127.0.0.1/file.zip"} {
 		u, err := url.Parse(target)
 		if err != nil {
 			t.Fatal(err)

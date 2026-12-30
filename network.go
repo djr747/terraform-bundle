@@ -48,15 +48,17 @@ func loadNetworkPrefixes() (netip.Prefix, []netip.Prefix) {
 }
 
 func distributionGET(ctx context.Context, endpoint string, timeout time.Duration) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	target, err := url.ParseRequestURI(endpoint)
 	if err != nil {
 		return nil, err
 	}
-	if err := checkDistributionURL(req.URL); err != nil {
+	if err := checkDistributionURL(target); err != nil {
 		return nil, err
 	}
+
+	req := &http.Request{Method: http.MethodGet, URL: target, Header: make(http.Header)}
 	client := &http.Client{Transport: distributionTransport, Timeout: timeout, CheckRedirect: checkRedirect}
-	return client.Do(req)
+	return client.Do(req.WithContext(ctx))
 }
 
 func checkDialAddress(_, address string, _ syscall.RawConn) error {
@@ -68,6 +70,10 @@ func checkDialAddress(_, address string, _ syscall.RawConn) error {
 	if err != nil {
 		return err
 	}
+	return checkPublicDistributionIP(ip)
+}
+
+func checkPublicDistributionIP(ip netip.Addr) error {
 	ip = ip.Unmap()
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.Zone() != "" || (ip.Is6() && !globalIPv6.Contains(ip)) {
 		return fmt.Errorf("distribution requests require a public IP address: %s", ip)
@@ -83,6 +89,9 @@ func checkDialAddress(_, address string, _ syscall.RawConn) error {
 func checkDistributionURL(u *url.URL) error {
 	if u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return errors.New("distribution requests require an HTTPS URL without credentials")
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		return checkPublicDistributionIP(ip)
 	}
 	return nil
 }
