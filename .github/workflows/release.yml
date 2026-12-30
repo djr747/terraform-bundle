@@ -36,9 +36,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
 jobs:
   check-version-changed:
     name: Check if Version Changed
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-26.04
     permissions:
       contents: read
@@ -77,7 +82,8 @@ jobs:
             exit 0
           fi
 
-          BEFORE_VERSION="$(git show "${EVENT_BEFORE}:VERSION" 2>/dev/null | tr -d '[:space:]')"
+          BEFORE_VERSION="$(git show "${EVENT_BEFORE}:VERSION" 2>/dev/null || true)"
+          BEFORE_VERSION="$(printf '%s' "$BEFORE_VERSION" | tr -d '[:space:]')"
           AFTER_VERSION="$(tr -d '[:space:]' < VERSION)"
           if [ "$BEFORE_VERSION" != "$AFTER_VERSION" ]; then
             echo "version-changed=true" >> "$GITHUB_OUTPUT"
@@ -98,6 +104,7 @@ jobs:
       version: ${{ steps.set_version.outputs.version }}
       version-number: ${{ steps.set_version.outputs.version-number }}
       already-released: ${{ steps.set_version.outputs.already-released }}
+      release-ref: ${{ steps.set_version.outputs.release-ref }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,75 +117,46 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
+          MANIFEST="$(tr -d '[:space:]' < VERSION)"
+          VERSION_NUMBER="${MANIFEST#v}"
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            VERSION="$INPUT_VERSION"
-          else
-            # push event: read the version from the VERSION manifest
-            VERSION="$(tr -d '[:space:]' < VERSION)"
+            VERSION_NUMBER="${INPUT_VERSION#v}"
           fi
 
-          # Normalize: strip any 'v' prefix for the version number, keep the
-          # tagged form (v-prefixed) for tags and releases.
-          VERSION_NUMBER="${VERSION#v}"
-          echo "version=v$VERSION_NUMBER" >> "$GITHUB_OUTPUT"
-          echo "version-number=$VERSION_NUMBER" >> "$GITHUB_OUTPUT"
-          echo "already-released=false" >> "$GITHUB_OUTPUT"
-          echo "Releasing version: v$VERSION_NUMBER"
+          source .github/scripts/release-inputs.sh
+          valid_release_version "$VERSION_NUMBER"
 
-          # Idempotency guard (bootstrap and re-run safety): if this version
-          # is both tagged and published, there is nothing to do. Downstream
-          # jobs skip and the run stays green.
-          if [ -n "$(git ls-remote --tags origin "refs/tags/v$VERSION_NUMBER")" ] \
-             && gh release view "v$VERSION_NUMBER" --repo "$REPO" >/dev/null 2>&1; then
-            echo "already-released=true" >> "$GITHUB_OUTPUT"
-            echo "v$VERSION_NUMBER is already tagged and published - release run is a no-op" >> "$GITHUB_STEP_SUMMARY"
-          fi
-
-          # Recovery pinning: when the tag already exists (re-cut after a
-          # failed publication, possibly with main advanced since), build the
-          # TAGGED commit so the published binaries always match the release's
-          # source. Otherwise build the triggering commit.
-          RELEASE_REF="$GITHUB_SHA"
-          if git fetch --quiet origin "+refs/tags/v$VERSION_NUMBER:refs/tags/ci-release-pin" 2>/dev/null; then
-            PINNED="$(git rev-parse --verify 'refs/tags/ci-release-pin^{commit}' 2>/dev/null)"
-            if [ -n "$PINNED" ]; then
-              RELEASE_REF="$PINNED"
-              echo "Tag v$VERSION_NUMBER exists - pinning release build to tagged commit $RELEASE_REF" >> "$GITHUB_STEP_SUMMARY"
+          TAG="v$VERSION_NUMBER"
+          RELEASE_REF="$(git rev-parse HEAD)"
+          TAG_REF="$(git ls-remote --refs origin "refs/tags/$TAG")"
+          ALREADY_RELEASED=false
+          if [ -n "$TAG_REF" ]; then
+            git fetch --quiet origin "refs/tags/$TAG"
+            RELEASE_REF="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            git checkout --quiet --detach "$RELEASE_REF"
+            MANIFEST="$(tr -d '[:space:]' < VERSION)"
+            if [ "$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
+              ALREADY_RELEASED=true
+              echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
             fi
           fi
-          echo "release-ref=$RELEASE_REF" >> "$GITHUB_OUTPUT"
 
-      - name: Validate semantic version
-        env:
-          VERSION_NUMBER: ${{ steps.set_version.outputs.version-number }}
-        run: |
-          if ! [[ "$VERSION_NUMBER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::Invalid semantic version format: $VERSION_NUMBER"
+          if [ "${MANIFEST#v}" != "$VERSION_NUMBER" ]; then
+            echo "::error::Requested release $TAG does not match VERSION at the release commit"
             exit 1
           fi
 
-      - name: Validate CHANGELOG section
-        env:
-          VERSION_NUMBER: ${{ steps.set_version.outputs.version-number }}
-        run: |
-          # koir discipline: exactly one, non-empty section per released version
-          SECTIONS=$(awk -v ver="$VERSION_NUMBER" 'index($0, "## [" ver "]") == 1 { n++ } END { print n+0 }' CHANGELOG.md)
-          if [ "$SECTIONS" != "1" ]; then
-            echo "::error::CHANGELOG.md must have exactly one '## [$VERSION_NUMBER]' section (found $SECTIONS)"
-            exit 1
-          fi
-          BODY=$(awk -v ver="$VERSION_NUMBER" '
-            index($0, "## [" ver "]") == 1 { inside=1; next }
-            inside && index($0, "## [") == 1 { exit }
-            inside { print }
-          ' CHANGELOG.md)
-          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
-            echo "::error::CHANGELOG.md section for $VERSION_NUMBER is empty"
-            exit 1
-          fi
+          validate_release_changelog "$VERSION_NUMBER"
+
+          {
+            echo "version=$TAG"
+            echo "version-number=$VERSION_NUMBER"
+            echo "already-released=$ALREADY_RELEASED"
+            echo "release-ref=$RELEASE_REF"
+          } >> "$GITHUB_OUTPUT"
 
   test:
-    name: Unit tests
+    name: Unit and integration tests
     runs-on: ubuntu-26.04
     needs: validate-version
     if: needs.validate-version.outputs.already-released != 'true'
@@ -194,7 +172,12 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - run: go vet ./...
       - run: go test ./...
+      - name: Terraform and OpenTofu integration tests
+        env:
+          TF_ACC: "1"
+        run: go test -v -timeout 15m -run TestIntegration_ ./...
 
   build:
     name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
@@ -228,6 +211,7 @@ jobs:
       GOOS: ${{ matrix.goos }}
       GOARCH: ${{ matrix.goarch }}
       TAG: ${{ needs.validate-version.outputs.version }}
+      CGO_ENABLED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -263,50 +247,13 @@ jobs:
           path: |
             ${{ env.ARCHIVE }}
             ${{ env.ARCHIVE }}.sha256
-          retention-days: 1
-
-  create-git-tag:
-    name: Create Git Tag
-    runs-on: ubuntu-26.04
-    needs: [validate-version, build]
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.validate-version.outputs.release-ref }}
-
-      - name: Configure git user
-        run: |
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git config --global user.name "github-actions[bot]"
-
-      - name: Check if tag already exists
-        id: tag_check
-        env:
-          VERSION: ${{ needs.validate-version.outputs.version }}
-        run: |
-          if [ -n "$(git ls-remote --tags origin "refs/tags/$VERSION")" ]; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Tag $VERSION already exists - reusing it"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Create and push git tag
-        if: steps.tag_check.outputs.exists == 'false'
-        env:
-          VERSION: ${{ needs.validate-version.outputs.version }}
-        run: |
-          git tag -a "$VERSION" -m "Release $VERSION"
-          git push origin "$VERSION"
-          echo "Created and pushed tag $VERSION"
+          if-no-files-found: error
+          retention-days: 7
 
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-26.04
-    needs: [validate-version, build, create-git-tag]
+    needs: [validate-version, build]
     permissions:
       contents: write
     steps:
@@ -322,53 +269,89 @@ jobs:
           merge-multiple: true
           path: dist/
 
-      - name: Create combined checksums file
+      - name: Verify release archives and combine checksums
         env:
           TAG: ${{ needs.validate-version.outputs.version }}
         run: |
-          cd dist/
-          cat ./*.sha256 > "../terraform-bundle_${TAG}_SHA256SUMS"
-          mv "../terraform-bundle_${TAG}_SHA256SUMS" .
+          cd dist
+          for platform in linux_amd64 linux_arm64 windows_amd64 darwin_arm64; do
+            test -s "terraform-bundle_${TAG}_${platform}.zip"
+          done
+          for archive in ./terraform-bundle_"${TAG}"_*.zip; do
+            test -s "${archive}.sha256"
+            unzip -tq "$archive"
+          done
+          cat ./*.sha256 > "terraform-bundle_${TAG}_SHA256SUMS"
+          sha256sum --strict --check "terraform-bundle_${TAG}_SHA256SUMS"
 
       - name: Build release notes
         env:
           TAG: ${{ needs.validate-version.outputs.version }}
           VERSION_NUMBER: ${{ needs.validate-version.outputs.version-number }}
+          DOWNLOAD_URL: ${{ github.server_url }}/${{ github.repository }}/releases/download/${{ needs.validate-version.outputs.version }}
         run: |
+          CHECKSUMS="terraform-bundle_${TAG}_SHA256SUMS"
           {
             awk -v ver="$VERSION_NUMBER" '
               index($0, "## [" ver "]") == 1 { inside=1; next }
               inside && index($0, "## [") == 1 { exit }
               inside { print }
             ' CHANGELOG.md
-            echo ""
-            echo "---"
-            echo ""
-            echo "## Supported platforms"
-            echo ""
-            echo "| OS      | Architecture |"
-            echo "|---------|-------------|"
-            echo "| Linux   | amd64, arm64, arm, 386 |"
-            echo "| macOS   | amd64, arm64 |"
-            echo "| Windows | amd64, 386 |"
-            echo "| FreeBSD | amd64 |"
-            echo ""
-            echo "## Checksum verification"
-            echo ""
-            echo "Download \`terraform-bundle_${TAG}_SHA256SUMS\` and verify:"
-            echo ""
-            echo '```shell'
-            echo "sha256sum --check terraform-bundle_${TAG}_SHA256SUMS"
-            echo '```'
+            printf '\n## Downloads\n\n'
+            echo '| Platform | Download | SHA-256 |'
+            echo '|----------|----------|---------|'
+            for file in dist/terraform-bundle_"${TAG}"_*.zip; do
+              archive="${file##*/}"
+              platform="${archive#terraform-bundle_${TAG}_}"
+              platform="${platform%.zip}"
+              arch="${platform#*_}"
+              case "${platform%%_*}" in
+                linux) os="Linux" ;;
+                darwin) os="macOS" ;;
+                windows) os="Windows" ;;
+                freebsd) os="FreeBSD" ;;
+                *) exit 1 ;;
+              esac
+              printf '| %s %s | [ZIP](%s/%s) | [SHA-256](%s/%s.sha256) |\n' \
+                "$os" "$arch" "$DOWNLOAD_URL" "$archive" "$DOWNLOAD_URL" "$archive"
+            done
+            printf '\n[Download checksums for all archives](%s/%s).\n' "$DOWNLOAD_URL" "$CHECKSUMS"
           } > RELEASE_NOTES.md
           cat RELEASE_NOTES.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          tag_name: ${{ needs.validate-version.outputs.version }}
-          name: "terraform-bundle ${{ needs.validate-version.outputs.version }}"
-          body_path: RELEASE_NOTES.md
-          draft: false
-          prerelease: ${{ contains(needs.validate-version.outputs.version, '-') }}
-          files: dist/*
+      - name: Tag and publish the verified release
+        env:
+          TAG: ${{ needs.validate-version.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG_REF="$(git ls-remote --refs origin "refs/tags/$TAG")"
+          if [ -z "$TAG_REF" ]; then
+            git -c user.name='github-actions[bot]' \
+                -c user.email='github-actions[bot]@users.noreply.github.com' \
+                tag -a "$TAG" -m "Release $TAG"
+            git push origin "refs/tags/$TAG"
+          else
+            git fetch --quiet origin "refs/tags/$TAG"
+            if [ "$(git rev-parse 'FETCH_HEAD^{commit}')" != "$(git rev-parse HEAD)" ]; then
+              echo "::error::Tag $TAG points to a different commit than the build"
+              exit 1
+            fi
+          fi
+
+          if DRAFT="$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$DRAFT" = false ]; then
+              echo "$TAG is already published." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          else
+            gh release create "$TAG" --verify-tag --draft \
+              --title "terraform-bundle $TAG" --notes-file RELEASE_NOTES.md
+          fi
+          gh release upload "$TAG" dist/* --clobber
+          diff -u <(cd dist && printf '%s\n' * | sort) \
+            <(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)
+
+          PRERELEASE=false
+          if [[ "$TAG" == *-* ]]; then PRERELEASE=true; fi
+          gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE" \
+            --title "terraform-bundle $TAG" --notes-file RELEASE_NOTES.md

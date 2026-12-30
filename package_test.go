@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +20,51 @@ import (
 
 	"github.com/hashicorp/go-version"
 )
+
+func newTestDistributionServer(t *testing.T, handler http.HandlerFunc) *httptest.Server {
+	t.Helper()
+	server := httptest.NewTLSServer(handler)
+	t.Cleanup(server.Close)
+	_, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The test certificate covers example.com. Route that hostname to the
+	// test listener while exercising the production URL checks.
+	server.URL = "https://" + net.JoinHostPort("example.com", port)
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	dialer := &net.Dialer{}
+	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(address)
+		if err != nil || host != "example.com" {
+			return nil, fmt.Errorf("unexpected test server address %q", address)
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
+	original := distributionTransport
+	distributionTransport = transport
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		distributionTransport = original
+	})
+	return server
+}
+
+func mockTerraformRelease(t *testing.T, status int) {
+	t.Helper()
+	var archive []byte
+	if status == http.StatusOK {
+		archive = makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
+	}
+	server := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		w.Write(archive)
+	})
+
+	original := releaseHost
+	releaseHost = server.URL
+	t.Cleanup(func() { releaseHost = original })
+}
 
 func TestPackageCommandRejectsUnsafeOSArch(t *testing.T) {
 	cases := []struct {
@@ -54,8 +101,7 @@ func TestPackageCommandRejectsUnsafeOSArch(t *testing.T) {
 }
 
 func TestBundleFilename(t *testing.T) {
-	cmd := &PackageCommand{}
-	got := cmd.bundleFilename("1.2.3", time.Date(2026, 4, 16, 22, 47, 0, 0, time.FixedZone("x", -7*60*60)), "linux", "amd64")
+	got := bundleFilename("terraform", "1.2.3", time.Date(2026, 4, 16, 22, 47, 0, 0, time.FixedZone("x", -7*60*60)), "linux", "amd64")
 	want := "terraform_1.2.3-bundle2026041705_linux_amd64.zip"
 	if got != want {
 		t.Fatalf("unexpected filename\nwant: %s\ngot:  %s", want, got)
@@ -63,8 +109,7 @@ func TestBundleFilename(t *testing.T) {
 }
 
 func TestCoreURL(t *testing.T) {
-	cmd := &PackageCommand{}
-	got := cmd.coreURL("1.2.3", "linux", "amd64")
+	got := coreURL("terraform", "1.2.3", "linux", "amd64")
 	want := "https://releases.hashicorp.com/terraform/1.2.3/terraform_1.2.3_linux_amd64.zip"
 	if got != want {
 		t.Fatalf("unexpected URL\nwant: %s\ngot:  %s", want, got)
@@ -208,7 +253,7 @@ func TestFindLocalProviderBinary_found(t *testing.T) {
 	root := buildLocalPluginDir(t, "example.com", "myorg", "myprovider", "1.2.3", "linux", "amd64")
 
 	src := providerSource{Host: "example.com", Namespace: "myorg", Type: "myprovider"}
-	bin, found := findLocalProviderBinary(root, src, "1.2.3", "linux", "amd64")
+	bin, found := findLocalProviderBinary(os.DirFS(root), src, "1.2.3", "linux", "amd64")
 	if !found {
 		t.Fatal("expected provider binary to be found")
 	}
@@ -221,7 +266,7 @@ func TestFindLocalProviderBinary_constraintMismatch(t *testing.T) {
 	root := buildLocalPluginDir(t, "example.com", "myorg", "myprovider", "1.2.3", "linux", "amd64")
 
 	src := providerSource{Host: "example.com", Namespace: "myorg", Type: "myprovider"}
-	_, found := findLocalProviderBinary(root, src, ">= 2.0.0", "linux", "amd64")
+	_, found := findLocalProviderBinary(os.DirFS(root), src, ">= 2.0.0", "linux", "amd64")
 	if found {
 		t.Fatal("expected no match for non-satisfying constraint")
 	}
@@ -231,7 +276,7 @@ func TestFindLocalProviderBinary_wrongPlatform(t *testing.T) {
 	root := buildLocalPluginDir(t, "example.com", "myorg", "myprovider", "1.2.3", "linux", "amd64")
 
 	src := providerSource{Host: "example.com", Namespace: "myorg", Type: "myprovider"}
-	_, found := findLocalProviderBinary(root, src, "1.2.3", "darwin", "amd64")
+	_, found := findLocalProviderBinary(os.DirFS(root), src, "1.2.3", "darwin", "amd64")
 	if found {
 		t.Fatal("expected no match for wrong platform")
 	}
@@ -251,7 +296,7 @@ func TestFindLocalProviderBinary_prefersNewest(t *testing.T) {
 	}
 
 	src := providerSource{Host: "example.com", Namespace: "myorg", Type: "myprovider"}
-	bin, found := findLocalProviderBinary(root, src, ">= 1.0.0", "linux", "amd64")
+	bin, found := findLocalProviderBinary(os.DirFS(root), src, ">= 1.0.0", "linux", "amd64")
 	if !found {
 		t.Fatal("expected a binary to be found")
 	}
@@ -304,7 +349,7 @@ func TestCopyFile_happyPath(t *testing.T) {
 	if err := os.WriteFile(src, []byte("hello world"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := copyFile(src, dst); err != nil {
+	if err := copyFile(os.DirFS(filepath.Dir(src)), filepath.Base(src), dst); err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 	data, err := os.ReadFile(dst)
@@ -317,7 +362,7 @@ func TestCopyFile_happyPath(t *testing.T) {
 }
 
 func TestCopyFile_missingSrc(t *testing.T) {
-	err := copyFile("/nonexistent/src.txt", filepath.Join(t.TempDir(), "dst.txt"))
+	err := copyFile(os.DirFS(t.TempDir()), "missing.txt", filepath.Join(t.TempDir(), "dst.txt"))
 	if err == nil {
 		t.Fatal("expected error for missing source file")
 	}
@@ -326,7 +371,7 @@ func TestCopyFile_missingSrc(t *testing.T) {
 func TestCopyFile_srcIsDirectory(t *testing.T) {
 	dir := t.TempDir()
 	dst := filepath.Join(t.TempDir(), "dst.txt")
-	err := copyFile(dir, dst)
+	err := copyFile(os.DirFS(dir), ".", dst)
 	if err == nil {
 		t.Fatal("expected error when source is directory")
 	}
@@ -553,10 +598,9 @@ func TestExtractZip_specialModeBitsStripped(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestGetJSON_success(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"key": "value"})
-	}))
-	defer ts.Close()
+	})
 
 	var result map[string]string
 	if err := getJSON(context.Background(), ts.URL, &result); err != nil {
@@ -568,11 +612,10 @@ func TestGetJSON_success(t *testing.T) {
 }
 
 func TestGetJSON_non200(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte("not found"))
-	}))
-	defer ts.Close()
+	})
 
 	var result map[string]string
 	err := getJSON(context.Background(), ts.URL, &result)
@@ -585,10 +628,9 @@ func TestGetJSON_non200(t *testing.T) {
 }
 
 func TestGetJSON_invalidJSON(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("not-json!!!"))
-	}))
-	defer ts.Close()
+	})
 
 	var result map[string]string
 	if err := getJSON(context.Background(), ts.URL, &result); err == nil {
@@ -610,11 +652,10 @@ func TestGetJSON_badURL(t *testing.T) {
 
 func TestDownloadAndExtractZip_success(t *testing.T) {
 	zipBytes := makeZipBytes(t, map[string]string{"file.txt": "hello"})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(zipBytes)
-	}))
-	defer ts.Close()
+	})
 
 	destDir := t.TempDir()
 	if err := downloadAndExtractZip(ts.URL+"/test.zip", destDir); err != nil {
@@ -626,10 +667,9 @@ func TestDownloadAndExtractZip_success(t *testing.T) {
 }
 
 func TestDownloadAndExtractZip_non200(t *testing.T) {
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
-	}))
-	defer ts.Close()
+	})
 
 	err := downloadAndExtractZip(ts.URL+"/test.zip", t.TempDir())
 	if err == nil {
@@ -652,16 +692,11 @@ func TestDownloadAndExtractZip_badURL(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestResolveProviderVersion_success(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"versions":[`+
 			`{"version":"2.0.0","platforms":[{"os":"linux","arch":"amd64"}]},`+
 			`{"version":"1.5.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -679,15 +714,10 @@ func TestResolveProviderVersion_success(t *testing.T) {
 }
 
 func TestResolveProviderVersion_noMatch(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		// Version exists but only for windows, not linux
 		io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"windows","arch":"amd64"}]}]}`)
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -703,15 +733,10 @@ func TestResolveProviderVersion_noMatch(t *testing.T) {
 }
 
 func TestResolveProviderVersion_httpError(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		w.Write([]byte("not found"))
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -725,16 +750,11 @@ func TestResolveProviderVersion_httpError(t *testing.T) {
 
 func TestResolveProviderVersion_skipInvalidVersion(t *testing.T) {
 	// Server returns a mix of invalid and valid semver; the invalid one is skipped.
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"versions":[`+
 			`{"version":"not-semver","platforms":[{"os":"linux","arch":"amd64"}]},`+
 			`{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "testns", Type: "testtype"}
@@ -754,16 +774,11 @@ func TestResolveProviderVersion_skipInvalidVersion(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestDownloadAndExtractProviderArchive_nonHTTPSDownloadURL(t *testing.T) {
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{
 			"download_url": "http://example.com/provider.zip", // non-HTTPS
 		})
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	src := providerSource{Host: tsURL.Host, Namespace: "ns", Type: "mytype"}
@@ -772,7 +787,7 @@ func TestDownloadAndExtractProviderArchive_nonHTTPSDownloadURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error for non-HTTPS download URL")
 	}
-	if !strings.Contains(err.Error(), "non-HTTPS") {
+	if !strings.Contains(err.Error(), "require an HTTPS URL") {
 		t.Fatalf("unexpected error: %s", err)
 	}
 }
@@ -782,7 +797,7 @@ func TestDownloadAndExtractProviderArchive_success(t *testing.T) {
 
 	// The server handles both the metadata request and the zip download.
 	var tsURL *url.URL
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/download/linux/amd64") {
 			json.NewEncoder(w).Encode(map[string]string{
 				"download_url": "https://" + tsURL.Host + "/provider.zip",
@@ -791,14 +806,9 @@ func TestDownloadAndExtractProviderArchive_success(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(zipBytes)
-	}))
-	defer ts.Close()
+	})
 	parsed, _ := url.Parse(ts.URL)
 	tsURL = parsed
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
 
 	src := providerSource{Host: tsURL.Host, Namespace: "ns", Type: "mytype"}
 	destDir := t.TempDir()
@@ -861,17 +871,7 @@ func TestPackageCommandRun_validConfigNoProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Serve a minimal valid zip for the core Terraform download.
-	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusOK)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -891,14 +891,7 @@ func TestPackageCommandRun_coreDownloadFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusNotFound)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -939,20 +932,7 @@ providers {
 		t.Fatal(err)
 	}
 
-	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
-
-	// Restore pluginDir after the test (Run will override the global).
-	origPluginDir := pluginDir
-	t.Cleanup(func() { pluginDir = origPluginDir })
+	mockTerraformRelease(t, http.StatusOK)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -969,12 +949,12 @@ providers {
 func TestInstallProviders_empty(t *testing.T) {
 	workDir := t.TempDir()
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{},
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64"); err != nil {
+	if err := cmd.installProviders(workDir, cfg, "linux", "amd64", ".plugins"); err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 }
@@ -983,19 +963,15 @@ func TestInstallProviders_localBinary(t *testing.T) {
 	workDir := t.TempDir()
 	localRoot := buildLocalPluginDir(t, "registry.terraform.io", "hashicorp", "aws", "5.0.0", "linux", "amd64")
 
-	origPluginDir := pluginDir
-	pluginDir = localRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
-
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{"5.0.0"}},
 		},
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64"); err != nil {
+	if err := cmd.installProviders(workDir, cfg, "linux", "amd64", localRoot); err != nil {
 		t.Fatalf("unexpected error: %s", err)
 	}
 
@@ -1008,111 +984,51 @@ func TestInstallProviders_localBinary(t *testing.T) {
 }
 
 func TestInstallProviders_remoteProvider(t *testing.T) {
-	workDir := t.TempDir()
+	const binary = "terraform-provider-myprovider_v1.0.0_x5"
+	archive := makeZipBytes(t, map[string]string{binary: "fake binary"})
 
-	// Empty plugin dir ensures no local binary is found.
-	emptyRoot := t.TempDir()
-	origPluginDir := pluginDir
-	pluginDir = emptyRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
-
-	providerZipBytes := makeZipBytes(t, map[string]string{
-		"terraform-provider-myprovider_v1.0.0_x5": "fake binary",
-	})
-
-	// tsURL is set before any requests are processed (handler captures by pointer).
-	var tsURL *url.URL
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.Contains(r.URL.Path, "/versions"):
+		case strings.HasSuffix(r.URL.Path, "/versions"):
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
 		case strings.Contains(r.URL.Path, "/download/"):
 			json.NewEncoder(w).Encode(map[string]string{
-				"download_url": "https://" + tsURL.Host + "/provider.zip",
+				"download_url": "https://" + r.Host + "/provider.zip",
 			})
+		case r.URL.Path == "/provider.zip":
+			w.Write(archive)
 		default:
-			w.Header().Set("Content-Type", "application/zip")
-			w.Write(providerZipBytes)
+			http.NotFound(w, r)
 		}
-	}))
-	defer ts.Close()
-	parsed, _ := url.Parse(ts.URL)
-	tsURL = parsed
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
-
-	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
-		Providers: map[string]ProviderConfig{
-			"myprovider": {
-				Versions: []string{"1.0.0"},
-				Source:   fmt.Sprintf("%s/testns/myprovider", tsURL.Host),
-			},
-		},
-	}
-
-	var out, errBuf bytes.Buffer
-	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64"); err != nil {
-		t.Fatalf("unexpected error: %s; stderr: %s", err, errBuf.String())
-	}
-}
-
-func TestInstallProviders_dedup(t *testing.T) {
-	// Two constraints that both resolve to the same version trigger dedup.
-	workDir := t.TempDir()
-
-	emptyRoot := t.TempDir()
-	origPluginDir := pluginDir
-	pluginDir = emptyRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
-
-	providerZipBytes := makeZipBytes(t, map[string]string{
-		"terraform-provider-myprovider_v1.0.0_x5": "fake binary",
 	})
+	hostname := strings.TrimPrefix(server.URL, "https://")
 
-	var tsURL *url.URL
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.Contains(r.URL.Path, "/versions"):
-			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
-		case strings.Contains(r.URL.Path, "/download/"):
-			json.NewEncoder(w).Encode(map[string]string{
-				"download_url": "https://" + tsURL.Host + "/provider.zip",
-			})
-		default:
-			w.Header().Set("Content-Type", "application/zip")
-			w.Write(providerZipBytes)
-		}
-	}))
-	defer ts.Close()
-	parsed, _ := url.Parse(ts.URL)
-	tsURL = parsed
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
-
-	// Two version constraints that both select 1.0.0 => second is a dedup.
-	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
-		Providers: map[string]ProviderConfig{
-			"myprovider": {
-				Versions: []string{"1.0.0", ">= 1.0.0"},
-				Source:   fmt.Sprintf("%s/testns/myprovider", tsURL.Host),
-			},
-		},
-	}
-
-	var out, errBuf bytes.Buffer
-	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64"); err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	if !strings.Contains(out.String(), "previously-installed") {
-		t.Fatalf("expected dedup message; got: %s", out.String())
+	for _, tc := range []struct {
+		name        string
+		constraints []string
+		wantDedup   bool
+	}{
+		{"single constraint", []string{"1.0.0"}, false},
+		{"overlapping constraints", []string{"1.0.0", ">= 1.0.0"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			cfg := &Config{Providers: map[string]ProviderConfig{
+				"myprovider": {Versions: tc.constraints, Source: hostname + "/testns/myprovider"},
+			}}
+			output := &captureUI{}
+			cmd := &PackageCommand{ui: output}
+			if err := cmd.installProviders(workDir, cfg, "linux", "amd64", t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(output.info.String(), "previously-installed"); got != tc.wantDedup {
+				t.Fatalf("deduplication message present = %t, want %t: %s", got, tc.wantDedup, output.info.String())
+			}
+			plugin := filepath.Join(workDir, "plugins", hostname, "testns", "myprovider", "1.0.0", "linux_amd64", binary)
+			if _, err := os.Stat(plugin); err != nil {
+				t.Fatalf("expected installed provider: %v", err)
+			}
+		})
 	}
 }
 
@@ -1123,7 +1039,7 @@ func TestInstallProviders_dedup(t *testing.T) {
 func TestInstallProviders_invalidSource(t *testing.T) {
 	workDir := t.TempDir()
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			// "a/b/c/d" has too many parts and will fail parseProviderSource.
 			"aws": {Versions: []string{"1.0.0"}, Source: "a/b/c/d"},
@@ -1131,7 +1047,7 @@ func TestInstallProviders_invalidSource(t *testing.T) {
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", ".plugins")
 	if err == nil {
 		t.Fatal("expected error for invalid source")
 	}
@@ -1143,14 +1059,14 @@ func TestInstallProviders_invalidSource(t *testing.T) {
 func TestInstallProviders_invalidConstraint(t *testing.T) {
 	workDir := t.TempDir()
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{"!invalid!"}},
 		},
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64"); err == nil {
+	if err := cmd.installProviders(workDir, cfg, "linux", "amd64", ".plugins"); err == nil {
 		t.Fatal("expected error for invalid constraint")
 	}
 }
@@ -1159,22 +1075,14 @@ func TestInstallProviders_resolveVersionError(t *testing.T) {
 	workDir := t.TempDir()
 
 	emptyRoot := t.TempDir()
-	origPluginDir := pluginDir
-	pluginDir = emptyRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
 
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"myprovider": {
 				Versions: []string{"1.0.0"},
@@ -1184,7 +1092,7 @@ func TestInstallProviders_resolveVersionError(t *testing.T) {
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", emptyRoot)
 	if err == nil {
 		t.Fatal("expected error for failed version resolution")
 	}
@@ -1197,27 +1105,19 @@ func TestInstallProviders_downloadError(t *testing.T) {
 	workDir := t.TempDir()
 
 	emptyRoot := t.TempDir()
-	origPluginDir := pluginDir
-	pluginDir = emptyRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
 
 	// Version query succeeds but the download endpoint returns 404.
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/versions") {
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"myprovider": {
 				Versions: []string{"1.0.0"},
@@ -1227,7 +1127,7 @@ func TestInstallProviders_downloadError(t *testing.T) {
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", emptyRoot)
 	if err == nil {
 		t.Fatal("expected error for failed download")
 	}
@@ -1243,7 +1143,7 @@ func TestInstallProviders_downloadError(t *testing.T) {
 func TestFindLocalProviderBinary_invalidConstraint(t *testing.T) {
 	root := t.TempDir()
 	src := providerSource{Host: "example.com", Namespace: "ns", Type: "mytype"}
-	_, found := findLocalProviderBinary(root, src, "!invalid!", "linux", "amd64")
+	_, found := findLocalProviderBinary(os.DirFS(root), src, "!invalid!", "linux", "amd64")
 	if found {
 		t.Fatal("expected not found for invalid constraint")
 	}
@@ -1269,7 +1169,7 @@ func TestFindLocalProviderBinary_nonDirEntryInVersionsDir(t *testing.T) {
 	}
 
 	src := providerSource{Host: "example.com", Namespace: "ns", Type: "mytype"}
-	bin, found := findLocalProviderBinary(root, src, "1.0.0", "linux", "amd64")
+	bin, found := findLocalProviderBinary(os.DirFS(root), src, "1.0.0", "linux", "amd64")
 	if !found {
 		t.Fatal("expected binary to be found despite non-dir entry")
 	}
@@ -1294,7 +1194,7 @@ func TestFindLocalProviderBinary_dirEntryInBinaryDir(t *testing.T) {
 	}
 
 	src := providerSource{Host: "example.com", Namespace: "ns", Type: "mytype"}
-	bin, found := findLocalProviderBinary(root, src, "1.0.0", "linux", "amd64")
+	bin, found := findLocalProviderBinary(os.DirFS(root), src, "1.0.0", "linux", "amd64")
 	if !found {
 		t.Fatal("expected binary to be found despite subdir entry")
 	}
@@ -1309,7 +1209,7 @@ func TestFindLocalProviderBinary_dirEntryInBinaryDir(t *testing.T) {
 
 func TestGetJSON_clientDoError(t *testing.T) {
 	// Start a server, grab its URL, then close it so the connection is refused.
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {})
 	tsURL := ts.URL
 	ts.Close()
 
@@ -1336,7 +1236,7 @@ func TestCopyFile_dstOpenError(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(roDir, "dst.txt")
-	err := copyFile(src, dst)
+	err := copyFile(os.DirFS(filepath.Dir(src)), filepath.Base(src), dst)
 	if err == nil {
 		t.Fatal("expected error when dst directory is not writable")
 	}
@@ -1359,32 +1259,23 @@ func TestPackageCommandRun_installProvidersError(t *testing.T) {
 
 	// Core download serves a valid zip.
 	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake"})
-	coreTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	coreTS := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/zip")
 		w.Write(zipBytes)
-	}))
-	defer coreTS.Close()
+	})
 
 	origReleaseHost := releaseHost
 	releaseHost = coreTS.URL
 	t.Cleanup(func() { releaseHost = origReleaseHost })
 
 	// Provider registry returns 404 to trigger installProviders error.
-	provTS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	provTS := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer provTS.Close()
+	})
 	provTSURL, _ := url.Parse(provTS.URL)
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = provTS.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
 
 	// Empty plugin dir so no local binary is found.
 	emptyRoot := t.TempDir()
-	origPluginDir := pluginDir
-	pluginDir = emptyRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
 
 	cfgContent := fmt.Sprintf(`
 terraform { version = "1.9.0" }
@@ -1402,7 +1293,7 @@ providers {
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	code := cmd.Run([]string{"-os", "linux", "-arch", "amd64", cfgFile})
+	code := cmd.Run([]string{"-os", "linux", "-arch", "amd64", "-plugin-dir", emptyRoot, cfgFile})
 	if code != 1 {
 		t.Fatalf("expected exit code 1, got %d; stderr: %s", code, errBuf.String())
 	}
@@ -1424,14 +1315,14 @@ func TestInstallProviders_mkdirError(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(workDir, 0o755) })
 
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{"1.0.0"}},
 		},
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", ".plugins")
 	if err == nil {
 		t.Fatal("expected error when workDir is not writable")
 	}
@@ -1469,16 +1360,7 @@ func TestPackageCommandRun_zipDirError(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Remove(cfgFile) })
 
-	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake"})
-	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusOK)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -1580,9 +1462,6 @@ func TestInstallProviders_localBinaryMkdirError(t *testing.T) {
 	workDir := t.TempDir()
 
 	localRoot := buildLocalPluginDir(t, "registry.terraform.io", "hashicorp", "aws", "5.0.0", "linux", "amd64")
-	origPluginDir := pluginDir
-	pluginDir = localRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
 
 	// Create pluginsRoot (writable) then registry.terraform.io host dir as
 	// non-writable so MkdirAll(targetDir) fails when trying to mkdir "hashicorp".
@@ -1597,14 +1476,14 @@ func TestInstallProviders_localBinaryMkdirError(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(hostDir, 0o755) })
 
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{"5.0.0"}},
 		},
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", localRoot)
 	if err == nil {
 		t.Fatal("expected error when plugin target dir can't be created")
 	}
@@ -1620,9 +1499,6 @@ func TestInstallProviders_copyFileError(t *testing.T) {
 	workDir := t.TempDir()
 
 	localRoot := buildLocalPluginDir(t, "registry.terraform.io", "hashicorp", "aws", "5.0.0", "linux", "amd64")
-	origPluginDir := pluginDir
-	pluginDir = localRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
 
 	// Pre-create the entire targetDir path: parent dirs writable, targetDir
 	// itself non-writable so MkdirAll is a no-op but copyFile fails.
@@ -1638,14 +1514,14 @@ func TestInstallProviders_copyFileError(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(targetDir, 0o755) })
 
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"aws": {Versions: []string{"5.0.0"}},
 		},
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", localRoot)
 	if err == nil {
 		t.Fatal("expected error when targetDir is not writable")
 	}
@@ -1661,22 +1537,14 @@ func TestInstallProviders_remoteMkdirError(t *testing.T) {
 	workDir := t.TempDir()
 
 	emptyRoot := t.TempDir()
-	origPluginDir := pluginDir
-	pluginDir = emptyRoot
-	t.Cleanup(func() { pluginDir = origPluginDir })
 
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ts := newTestDistributionServer(t, func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/versions") {
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-
-	origTransport := http.DefaultTransport
-	http.DefaultTransport = ts.Client().Transport
-	t.Cleanup(func() { http.DefaultTransport = origTransport })
+	})
 
 	tsURL, _ := url.Parse(ts.URL)
 
@@ -1692,7 +1560,7 @@ func TestInstallProviders_remoteMkdirError(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(hostDir, 0o755) })
 
 	cfg := &Config{
-		Terraform: TerraformConfig{Version: "1.9.0"},
+		Terraform: CoreConfig{Version: "1.9.0"},
 		Providers: map[string]ProviderConfig{
 			"myprovider": {
 				Versions: []string{"1.0.0"},
@@ -1702,11 +1570,85 @@ func TestInstallProviders_remoteMkdirError(t *testing.T) {
 	}
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	err := cmd.installProviders(workDir, cfg, "linux", "amd64")
+	err := cmd.installProviders(workDir, cfg, "linux", "amd64", emptyRoot)
 	if err == nil {
 		t.Fatal("expected error when remote plugin target dir can't be created")
 	}
 	if !strings.Contains(err.Error(), "failed creating provider target directory") {
 		t.Fatalf("unexpected error: %s", err)
+	}
+}
+
+func TestExtractZipPreservesExistingFiles(t *testing.T) {
+	destDir := t.TempDir()
+	existing := filepath.Join(destDir, "terraform")
+	if err := os.WriteFile(existing, []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive := makeTestZip(t, map[string]string{"terraform": "replacement"})
+	if err := extractZip(archive, destDir); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("expected existing file error, got %v", err)
+	}
+	content, err := os.ReadFile(existing)
+	if err != nil || string(content) != "existing" {
+		t.Fatalf("extraction changed the existing file: %q, %v", content, err)
+	}
+}
+
+func TestZipDirPreservesOutputSymlinkTarget(t *testing.T) {
+	srcDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(srcDir, "tofu"), []byte("binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	destDir := t.TempDir()
+	target := filepath.Join(destDir, "target")
+	if err := os.WriteFile(target, []byte("existing"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	archive := filepath.Join(destDir, "bundle.zip")
+	if err := os.Symlink(target, archive); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := zipDir(srcDir, archive); err != nil {
+		t.Fatal(err)
+	}
+	if !containsName(zipFileNames(t, archive), "tofu") {
+		t.Fatal("output archive does not contain the bundled binary")
+	}
+	content, err := os.ReadFile(target)
+	if err != nil || string(content) != "existing" {
+		t.Fatalf("writing the archive changed the symlink target: %q, %v", content, err)
+	}
+}
+
+func TestExtractZipRejectsPathsOutsideDestination(t *testing.T) {
+	destDir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(destDir, "linked")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	archive := makeTestZip(t, map[string]string{"linked/file.txt": "archive content"})
+	if err := extractZip(archive, destDir); err == nil {
+		t.Fatal("extraction accepted a destination outside its root")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "file.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("extraction wrote outside its root: %v", err)
+	}
+}
+
+func TestLocalProviderLookupStaysInsidePluginDirectory(t *testing.T) {
+	outside := buildLocalPluginDir(t, "example.com", "myorg", "myprovider", "1.2.3", "linux", "amd64")
+	inside := t.TempDir()
+	if err := os.Symlink(filepath.Join(outside, "example.com"), filepath.Join(inside, "example.com")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	root, err := os.OpenRoot(inside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	src := providerSource{Host: "example.com", Namespace: "myorg", Type: "myprovider"}
+	if bin, found := findLocalProviderBinary(root.FS(), src, "1.2.3", "linux", "amd64"); found {
+		t.Errorf("found a provider outside the plugin root: %s", bin)
 	}
 }

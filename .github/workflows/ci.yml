@@ -9,6 +9,11 @@ on:
 permissions:
   contents: read
 
+env:
+  SNYK_ORG_ID: 860aae0c-e6ff-4ea4-baf8-23765f31a64b
+  SNYK_CLI_VERSION: "v1.1310.0"
+  SNYK_SEVERITY: ${{ github.event_name == 'pull_request' && 'medium' || 'high' }}
+
 jobs:
   # -----------------------------------------------------------------------
   # Unit tests – always run, no network required
@@ -31,13 +36,23 @@ jobs:
         run: go test -coverprofile=coverage.out -covermode=atomic ./...
 
       - name: Show coverage summary
-        run: go tool cover -func=coverage.out
+        shell: bash
+        run: |
+          go tool cover -func=coverage.out | tee coverage-summary.txt
+          {
+            echo '### Go unit-test coverage'
+            echo '```text'
+            tail -n 1 coverage-summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload coverage report
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: coverage-report
-          path: coverage.out
+          path: |
+            coverage.out
+            coverage-summary.txt
           retention-days: 7
 
   # -----------------------------------------------------------------------
@@ -110,17 +125,13 @@ jobs:
 
   # -----------------------------------------------------------------------
   # Integration tests – require outbound network access to
-  #   releases.hashicorp.com and registry.terraform.io.
+  #   GitHub Releases, releases.hashicorp.com and both provider registries.
   #
-  # Runs automatically only on pushes to the default branch; on PRs the
-  # step is skipped unless the PR carries the `run-integration` label.
-  # You can also run them manually via workflow_dispatch (set the input).
+  # Runs on branch pushes and PRs labeled `run-integration`.
   # -----------------------------------------------------------------------
   integration:
     name: Integration tests (TF_ACC)
     runs-on: ubuntu-latest
-    # Only execute on pushes (not PRs from forks which lack secrets and may
-    # have restricted outbound network).
     if: >
       github.event_name == 'push' ||
       (github.event_name == 'pull_request' &&
@@ -141,14 +152,14 @@ jobs:
         run: go test -v -timeout 15m -run TestIntegration_ ./...
 
   # -----------------------------------------------------------------------
-  # Snyk security scan – checks dependencies and code for vulnerabilities.
+  # Snyk Open Source checks Go dependencies for vulnerabilities.
   #
   # Requires a SNYK_TOKEN repository secret.  On pull requests the step only
-  # reports (does not fail the build) so contributors can see findings;
-  # on pushes to the default branch a non-zero exit code will block the run.
+  # reports findings without failing the build. Scan errors always fail.
   # -----------------------------------------------------------------------
   snyk:
     name: Snyk security scan
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -162,19 +173,38 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Set up Snyk CLI
+        uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+        with:
+          snyk-version: ${{ env.SNYK_CLI_VERSION }}
+
       - name: Run Snyk to check for vulnerabilities
-        uses: snyk/actions/golang@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
-        with:
-          args: --severity-threshold=high --sarif-file-output=snyk.sarif
+          SNYK_REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+          SNYK_TARGET_REFERENCE: ${{ github.event.repository.default_branch }}
+        run: |
+          bash .github/scripts/snyk-scan.sh test --file=go.mod \
+            --remote-repo-url="$SNYK_REPOSITORY_URL" \
+            --target-reference="$SNYK_TARGET_REFERENCE" \
+            --severity-threshold="$SNYK_SEVERITY" --sarif-file-output=snyk.sarif
 
       - name: Upload Snyk SARIF result
         uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
-        if: always()
+        if: always() && hashFiles('snyk.sarif') != ''
         with:
           sarif_file: snyk.sarif
+
+      - name: Monitor the default branch in Snyk
+        if: github.event_name == 'push' && github.ref_name == github.event.repository.default_branch
+        env:
+          SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+          SNYK_REPOSITORY: ${{ github.repository }}
+          SNYK_REPOSITORY_URL: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          snyk monitor --org="$SNYK_ORG_ID" --file=go.mod \
+            --project-name="$SNYK_REPOSITORY" --remote-repo-url="$SNYK_REPOSITORY_URL" \
+            --target-reference="$GITHUB_REF_NAME"
 
   # -----------------------------------------------------------------------
   # Snyk Code (SAST) scan – static analysis of the source tree. This
@@ -193,6 +223,7 @@ jobs:
   # -----------------------------------------------------------------------
   snyk-code:
     name: Snyk Code scan
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -203,15 +234,16 @@ jobs:
 
       - name: Set up Snyk CLI
         uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+        with:
+          snyk-version: ${{ env.SNYK_CLI_VERSION }}
 
       - name: Run Snyk Code (SAST)
-        continue-on-error: ${{ github.event_name == 'pull_request' }}
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
         run: |
           # Snyk Code (SAST) only — never `snyk test` (open-source quota).
-          snyk code test \
-            --severity-threshold=high \
+          bash .github/scripts/snyk-scan.sh code test . \
+            --severity-threshold="$SNYK_SEVERITY" \
             --sarif-file-output=snyk-code.sarif \
             --json-file-output=snyk-code.json
 
@@ -370,29 +402,12 @@ jobs:
             exit 0
           fi
 
-          if ! [[ "$VERSION_NUMBER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::VERSION '$VERSION_NUMBER' is not valid SemVer"
-            exit 1
-          fi
-
-          SECTIONS=$(awk -v ver="$VERSION_NUMBER" 'index($0, "## [" ver "]") == 1 { n++ } END { print n+0 }' CHANGELOG.md)
-          if [ "$SECTIONS" != "1" ]; then
-            echo "::error::CHANGELOG.md must have exactly one '## [$VERSION_NUMBER]' section (found $SECTIONS)"
-            exit 1
-          fi
-
-          BODY=$(awk -v ver="$VERSION_NUMBER" '
-            index($0, "## [" ver "]") == 1 { inside=1; next }
-            inside && index($0, "## [") == 1 { exit }
-            inside { print }
-          ' CHANGELOG.md)
-          if [ -z "$(printf '%s' "$BODY" | tr -d '[:space:]')" ]; then
-            echo "::error::CHANGELOG.md section for $VERSION_NUMBER is empty"
-            exit 1
-          fi
+          source .github/scripts/release-inputs.sh
+          valid_release_version "$VERSION_NUMBER"
+          validate_release_changelog "$VERSION_NUMBER"
 
           if [ -n "$(git ls-remote --tags origin "refs/tags/v$VERSION_NUMBER")" ]; then
-            if gh release view "v$VERSION_NUMBER" --repo "$REPO" >/dev/null 2>&1; then
+            if [ "$(gh release view "v$VERSION_NUMBER" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null)" = false ]; then
               echo "v$VERSION_NUMBER is already tagged and published: merging this pull request will be a no-op for releasing." >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi

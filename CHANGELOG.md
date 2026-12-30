@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-30
+
+### Added
+
+- Package OpenTofu from an `opentofu` block using its official release archives
+  and default provider registry.
+- Add Terraform and OpenTofu examples with offline `init` and `plan` tests for
+  both bundles.
+
+### Changed
+
+- Update the Go toolchain and module lock, pin the Snyk CLI version, and run
+  both Snyk scans in the configured organization.
+- Add links to coverage, maintainability, duplication, and code scanning reports.
+
+### Fixed
+
+- Pin release builds and recovery to the validated commit. Verify the archives
+  and stage all assets before publishing direct download and checksum links.
+- Keep `-plugin-dir` overrides local to the invocation and reject null versions
+  in bundle configuration.
+
+### Security
+
+- Override the vulnerable transitive Goldmark version with v1.8.8 (CVE-2026-5160).
+- Restrict registry and archive requests to direct HTTPS connections to public
+  addresses. Apply the same policy to redirects and check the resolved address
+  at connection time (CWE-918).
+- Confine ZIP extraction and local provider lookup to their respective roots.
+  Reject unsafe ZIP names, special files and duplicate file entries (CWE-23).
+- Stage the output ZIP before moving it into place so a failed write leaves no
+  partial bundle and an existing output symlink is never followed.
+
 ## [1.0.0] - 2026-12-24
 
 ### Added
