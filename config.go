@@ -182,30 +182,26 @@ func decodeProviderConfig(expr hclsyntax.Expression) (ProviderConfig, error) {
 	attrs := val.AsValueMap()
 
 	versionsVal, ok := attrs["versions"]
-	if !ok {
+	if !ok || versionsVal.IsNull() || (!versionsVal.Type().IsTupleType() && !versionsVal.Type().IsListType()) {
 		return ProviderConfig{}, fmt.Errorf("required \"versions\" argument not found")
 	}
-	if !versionsVal.IsNull() && (versionsVal.Type().IsTupleType() || versionsVal.Type().IsListType()) {
-		iter := versionsVal.ElementIterator()
-		for iter.Next() {
-			_, item := iter.Element()
-			if item.IsNull() || item.Type() != cty.String {
-				return ProviderConfig{}, fmt.Errorf("versions entries must be strings")
-			}
-			cfg.Versions = append(cfg.Versions, item.AsString())
+	iter := versionsVal.ElementIterator()
+	for iter.Next() {
+		_, item := iter.Element()
+		if item.IsNull() || item.Type() != cty.String {
+			return ProviderConfig{}, fmt.Errorf("versions entries must be strings")
 		}
-	} else {
-		return ProviderConfig{}, fmt.Errorf("required \"versions\" argument not found")
+		cfg.Versions = append(cfg.Versions, item.AsString())
 	}
 
 	sourceVal, ok := attrs["source"]
-	if ok && !sourceVal.IsNull() {
-		if sourceVal.Type() != cty.String {
-			return ProviderConfig{}, fmt.Errorf("source must be a string")
-		}
-		cfg.Source = sourceVal.AsString()
+	if !ok || sourceVal.IsNull() {
+		return cfg, nil
 	}
-
+	if sourceVal.Type() != cty.String {
+		return ProviderConfig{}, fmt.Errorf("source must be a string")
+	}
+	cfg.Source = sourceVal.AsString()
 	return cfg, nil
 }
 

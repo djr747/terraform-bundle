@@ -310,7 +310,7 @@ func resolveProviderVersion(ctx context.Context, src providerSource, constraint 
 	return matches[0].String(), nil
 }
 
-func downloadAndExtractProviderArchive(ctx context.Context, src providerSource, v string, osName, archName, targetDir string) error {
+func downloadAndExtractProviderArchive(ctx context.Context, src providerSource, v, osName, archName, targetDir string) error {
 	endpoint := fmt.Sprintf("https://%s/v1/providers/%s/%s/%s/download/%s/%s", src.Host, src.Namespace, src.Type, v, osName, archName)
 	var info providerDownloadResponse
 	if err := getJSON(ctx, endpoint, &info); err != nil {

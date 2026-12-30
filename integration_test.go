@@ -5,7 +5,6 @@ package main
 
 import (
 	"archive/zip"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -97,10 +96,9 @@ providers {
 func TestIntegration_LocalProvider(t *testing.T) {
 	skipUnlessNetworkAccess(t)
 
-	pluginsRoot := t.TempDir()
-	createFakeProviderBinary(t, pluginsRoot, "example.com", "myorg", "myprovider", "1.0.0", "linux", "amd64")
+	pluginsRoot := buildLocalPluginDir(t, "example.com", "myorg", "myprovider", "1.0.0", "linux", "amd64")
 
-	configSrc := []byte(fmt.Sprintf(`
+	configSrc := []byte(`
 terraform {
   version = "1.9.8"
 }
@@ -110,7 +108,7 @@ providers {
     source   = "example.com/myorg/myprovider"
   }
 }
-`))
+`)
 
 	outDir := t.TempDir()
 	outFn, stdout, stderr := runBundlePackageWithPluginDir(t, configSrc, outDir, "linux", "amd64", pluginsRoot)
@@ -360,17 +358,4 @@ func containsNameSuffix(names []string, suffix string) bool {
 		}
 	}
 	return false
-}
-
-// createFakeProviderBinary creates a stub binary at the expected plugin path.
-func createFakeProviderBinary(t *testing.T, root, host, ns, typ, ver, osName, archName string) {
-	t.Helper()
-	dir := filepath.Join(root, host, ns, typ, ver, fmt.Sprintf("%s_%s", osName, archName))
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	bin := filepath.Join(dir, fmt.Sprintf("terraform-provider-%s", typ))
-	if err := os.WriteFile(bin, []byte("#!/bin/sh\necho fake provider"), 0o755); err != nil {
-		t.Fatal(err)
-	}
 }
