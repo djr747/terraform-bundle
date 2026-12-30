@@ -11,7 +11,7 @@ permissions:
 
 env:
   SNYK_ORG_ID: 860aae0c-e6ff-4ea4-baf8-23765f31a64b
-  SNYK_CLI_VERSION: "1.1310.0"
+  SNYK_CLI_VERSION: "v1.1310.0"
 
 jobs:
   # -----------------------------------------------------------------------

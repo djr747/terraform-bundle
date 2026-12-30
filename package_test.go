@@ -27,6 +27,24 @@ func useTestDistributionTransport(t *testing.T, transport http.RoundTripper) {
 	t.Cleanup(func() { distributionTransport = original })
 }
 
+func mockTerraformRelease(t *testing.T, status int) {
+	t.Helper()
+	var archive []byte
+	if status == http.StatusOK {
+		archive = makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
+	}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		w.Write(archive)
+	}))
+	t.Cleanup(server.Close)
+	useTestDistributionTransport(t, server.Client().Transport)
+
+	original := releaseHost
+	releaseHost = server.URL
+	t.Cleanup(func() { releaseHost = original })
+}
+
 func TestPackageCommandRejectsUnsafeOSArch(t *testing.T) {
 	cases := []struct {
 		flag    string
@@ -854,18 +872,7 @@ func TestPackageCommandRun_validConfigNoProviders(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Serve a minimal valid zip for the core Terraform download.
-	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusOK)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -885,15 +892,7 @@ func TestPackageCommandRun_coreDownloadFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusNotFound)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -934,17 +933,7 @@ providers {
 		t.Fatal(err)
 	}
 
-	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake-binary"})
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusOK)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
@@ -996,99 +985,53 @@ func TestInstallProviders_localBinary(t *testing.T) {
 }
 
 func TestInstallProviders_remoteProvider(t *testing.T) {
-	workDir := t.TempDir()
+	const binary = "terraform-provider-myprovider_v1.0.0_x5"
+	archive := makeZipBytes(t, map[string]string{binary: "fake binary"})
 
-	// Empty plugin dir ensures no local binary is found.
-	emptyRoot := t.TempDir()
-
-	providerZipBytes := makeZipBytes(t, map[string]string{
-		"terraform-provider-myprovider_v1.0.0_x5": "fake binary",
-	})
-
-	// tsURL is set before any requests are processed (handler captures by pointer).
-	var tsURL *url.URL
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
-		case strings.Contains(r.URL.Path, "/versions"):
+		case strings.HasSuffix(r.URL.Path, "/versions"):
 			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
 		case strings.Contains(r.URL.Path, "/download/"):
 			json.NewEncoder(w).Encode(map[string]string{
-				"download_url": "https://" + tsURL.Host + "/provider.zip",
+				"download_url": "https://" + r.Host + "/provider.zip",
 			})
+		case r.URL.Path == "/provider.zip":
+			w.Write(archive)
 		default:
-			w.Header().Set("Content-Type", "application/zip")
-			w.Write(providerZipBytes)
+			http.NotFound(w, r)
 		}
 	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
-	parsed, _ := url.Parse(ts.URL)
-	tsURL = parsed
+	t.Cleanup(server.Close)
+	useTestDistributionTransport(t, server.Client().Transport)
+	hostname := strings.TrimPrefix(server.URL, "https://")
 
-	cfg := &Config{
-		Terraform: CoreConfig{Version: "1.9.0"},
-		Providers: map[string]ProviderConfig{
-			"myprovider": {
-				Versions: []string{"1.0.0"},
-				Source:   fmt.Sprintf("%s/testns/myprovider", tsURL.Host),
-			},
-		},
-	}
-
-	var out, errBuf bytes.Buffer
-	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64", emptyRoot); err != nil {
-		t.Fatalf("unexpected error: %s; stderr: %s", err, errBuf.String())
-	}
-}
-
-func TestInstallProviders_dedup(t *testing.T) {
-	// Two constraints that both resolve to the same version trigger dedup.
-	workDir := t.TempDir()
-
-	emptyRoot := t.TempDir()
-
-	providerZipBytes := makeZipBytes(t, map[string]string{
-		"terraform-provider-myprovider_v1.0.0_x5": "fake binary",
-	})
-
-	var tsURL *url.URL
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.Contains(r.URL.Path, "/versions"):
-			io.WriteString(w, `{"versions":[{"version":"1.0.0","platforms":[{"os":"linux","arch":"amd64"}]}]}`)
-		case strings.Contains(r.URL.Path, "/download/"):
-			json.NewEncoder(w).Encode(map[string]string{
-				"download_url": "https://" + tsURL.Host + "/provider.zip",
-			})
-		default:
-			w.Header().Set("Content-Type", "application/zip")
-			w.Write(providerZipBytes)
-		}
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
-	parsed, _ := url.Parse(ts.URL)
-	tsURL = parsed
-
-	// Two version constraints that both select 1.0.0 => second is a dedup.
-	cfg := &Config{
-		Terraform: CoreConfig{Version: "1.9.0"},
-		Providers: map[string]ProviderConfig{
-			"myprovider": {
-				Versions: []string{"1.0.0", ">= 1.0.0"},
-				Source:   fmt.Sprintf("%s/testns/myprovider", tsURL.Host),
-			},
-		},
-	}
-
-	var out, errBuf bytes.Buffer
-	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
-	if err := cmd.installProviders(workDir, cfg, "linux", "amd64", emptyRoot); err != nil {
-		t.Fatalf("unexpected error: %s", err)
-	}
-	if !strings.Contains(out.String(), "previously-installed") {
-		t.Fatalf("expected dedup message; got: %s", out.String())
+	for _, tc := range []struct {
+		name        string
+		constraints []string
+		wantDedup   bool
+	}{
+		{"single constraint", []string{"1.0.0"}, false},
+		{"overlapping constraints", []string{"1.0.0", ">= 1.0.0"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			workDir := t.TempDir()
+			cfg := &Config{Providers: map[string]ProviderConfig{
+				"myprovider": {Versions: tc.constraints, Source: hostname + "/testns/myprovider"},
+			}}
+			output := &captureUI{}
+			cmd := &PackageCommand{ui: output}
+			if err := cmd.installProviders(workDir, cfg, "linux", "amd64", t.TempDir()); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(output.info.String(), "previously-installed"); got != tc.wantDedup {
+				t.Fatalf("deduplication message present = %t, want %t: %s", got, tc.wantDedup, output.info.String())
+			}
+			plugin := filepath.Join(workDir, "plugins", hostname, "testns", "myprovider", "1.0.0", "linux_amd64", binary)
+			if _, err := os.Stat(plugin); err != nil {
+				t.Fatalf("expected installed provider: %v", err)
+			}
+		})
 	}
 }
 
@@ -1427,17 +1370,7 @@ func TestPackageCommandRun_zipDirError(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Remove(cfgFile) })
 
-	zipBytes := makeZipBytes(t, map[string]string{"terraform": "fake"})
-	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Write(zipBytes)
-	}))
-	defer ts.Close()
-	useTestDistributionTransport(t, ts.Client().Transport)
-
-	origReleaseHost := releaseHost
-	releaseHost = ts.URL
-	t.Cleanup(func() { releaseHost = origReleaseHost })
+	mockTerraformRelease(t, http.StatusOK)
 
 	var out, errBuf bytes.Buffer
 	cmd := &PackageCommand{ui: &stdioUI{out: &out, err: &errBuf}}
